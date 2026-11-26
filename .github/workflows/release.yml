@@ -1,0 +1,105 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: ubuntu-latest
+            platform: linux
+          - os: ubuntu-24.04-arm
+            platform: linux
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up sccache
+        uses: AnswerDotAI/.github/actions/sccache@main
+        with:
+          r2-url: ${{ secrets.SCCACHE_R2 }}
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install tauri-cli on macOS
+        if: matrix.platform == 'macos'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build and package macOS app bundle
+        if: matrix.platform == 'macos'
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          arch="$(uname -m)"
+          asset="solvebridge-${tag}-macos-${arch}.tar.gz"
+          cargo tauri build --bundles app
+          mkdir -p dist/pkg
+          cp -R target/release/bundle/macos/Solvebridge.app dist/pkg/
+          cp README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/${asset}" .
+          shasum -a 256 "dist/${asset}" | awk -v f="${asset}" '{print $1 "  " f}' > "dist/SHA256SUMS-macos-${arch}"
+
+      - name: Build and package Linux binary
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          arch="$(uname -m)"
+          asset="solvebridge-${tag}-linux-${arch}.tar.gz"
+          cargo build --profile dist
+          mkdir -p dist/pkg
+          cp target/dist/solvebridge README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/${asset}" .
+          sha256sum "dist/${asset}" | awk -v f="${asset}" '{print $1 "  " f}' > "dist/SHA256SUMS-linux-${arch}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.platform }}-${{ runner.arch }}
+          path: |
+            dist/solvebridge-*.tar.gz
+            dist/SHA256SUMS-*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: cat artifacts/SHA256SUMS-* > artifacts/SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          assets=(artifacts/solvebridge-*.tar.gz artifacts/SHA256SUMS)
+          gh release create "${tag}" "${assets[@]}" --repo "${GH_REPO}" --generate-notes

@@ -1,0 +1,145 @@
+use futures_util::{SinkExt, StreamExt};
+use solvebridge::bridge::{ApprovalDecision, ApprovalEvent, RunnerFn, WsSessionConfig, run_ws_session};
+use solvebridge::exec::ExecOutput;
+use solvebridge::protocol::{HelloFrame, PLATFORM, ReplyFrame, SseParser, extract_solveit_cookie, http_to_ws_url};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+#[test]
+fn sse_and_url_parsing() {
+    let mut p = SseParser::default();
+    assert!(p.push(b": keepalive\r\n\r\nevent: snap").is_empty());
+    let mut evs = p.push(b"shot\r\ndata: {\"instances\":[]}\r\n\r\nevent: instance\ndata: caf\xc3");
+    assert_eq!(evs.len(), 1);
+    evs.extend(p.push(b"\xa9\ndata: line2\n\n"));
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].event, "snapshot");
+    assert_eq!(evs[0].data, "{\"instances\":[]}");
+    assert_eq!(evs[1].event, "instance");
+    assert_eq!(evs[1].data, "café\nline2");
+
+    assert_eq!(http_to_ws_url("https://abc.solve.it.com/", "mac").unwrap(), "wss://abc.solve.it.com/rusty/api/wsx?chan=mac");
+    assert_eq!(http_to_ws_url("http://localhost:5001", "mac").unwrap(), "ws://localhost:5001/rusty/api/wsx?chan=mac");
+    assert_eq!(extract_solveit_cookie(["other=1; Path=/", "_solveit=signed.tok; HttpOnly; Path=/"]).as_deref(), Some("signed.tok"));
+}
+
+#[tokio::test]
+async fn ws_bridge_hello_ping_approval_and_auto_approve() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/rusty/api/wsx?chan=mac");
+
+    let (approval_tx, mut approval_rx) = mpsc::unbounded_channel::<ApprovalEvent>();
+    let auto_approve = Arc::new(AtomicBool::new(false));
+    let runner: RunnerFn =
+        Arc::new(|script: String| Box::pin(async move { Ok(ExecOutput { stdout: format!("ran:{script}"), stderr: String::new(), returncode: 0 }) }));
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut saw_cookie = String::new();
+        #[allow(clippy::result_large_err)]
+        let mut ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
+            if let Some(v) = req.headers().get("cookie") { saw_cookie = v.to_str().unwrap_or("").to_string(); }
+            Ok(resp)
+        }).await.unwrap();
+        assert_eq!(saw_cookie, "_solveit=test-cookie");
+
+        let hello_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let hello: HelloFrame = serde_json::from_str(&hello_msg).unwrap();
+        assert_eq!(hello.event, "hello");
+        assert_eq!(hello.platform, PLATFORM);
+        assert_eq!(hello.app, "solvebridge");
+
+        ws.send(Message::Text(r#"{"id":"p1","cmd":"ping"}"#.into())).await.unwrap();
+        let pong: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(pong, ReplyFrame::Ping { id: "p1".into(), ok: true, platform: PLATFORM.into() });
+
+        ws.send(Message::Text(r#"{"id":"d1","cmd":"osascript","script":"bad"}"#.into())).await.unwrap();
+        let denied: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(denied, ReplyFrame::Error { id: "d1".into(), error: "denied by user".into() });
+
+        ws.send(Message::Text(r#"{"id":"a1","cmd":"osascript","script":"ok"}"#.into())).await.unwrap();
+        let ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(ran, ReplyFrame::Exec { id: "a1".into(), stdout: "ran:ok".into(), stderr: String::new(), returncode: 0 });
+
+        ws.send(Message::Text(r#"{"id":"a2","cmd":"osascript","script":"auto"}"#.into())).await.unwrap();
+        let auto_ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(auto_ran, ReplyFrame::Exec { id: "a2".into(), stdout: "ran:auto".into(), stderr: String::new(), returncode: 0 });
+        let _ = ws.close(None).await;
+    });
+
+    let auto_clone = auto_approve.clone();
+    let client = tokio::spawn(async move {
+        let _ = run_ws_session(WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, instance_name: "personal".into(),
+            auto_approve: auto_clone, approval_tx, approval_timeout: Duration::from_secs(5), runner, on_connected: None }).await;
+    });
+
+    let ApprovalEvent::Request(req1) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
+        panic!("expected Request");
+    };
+    assert_eq!(req1.instance_name, "personal");
+    assert_eq!(req1.script, "bad");
+    req1.respond.send(ApprovalDecision::Deny).unwrap();
+
+    let ApprovalEvent::Request(req2) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
+        panic!("expected Request");
+    };
+    assert_eq!(req2.script, "ok");
+    auto_approve.store(true, Ordering::Relaxed);
+    req2.respond.send(ApprovalDecision::Approve).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    client.abort();
+    assert!(approval_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn approval_timeout_emits_cancel_and_denies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (approval_tx, mut approval_rx) = mpsc::unbounded_channel::<ApprovalEvent>();
+    let runner: RunnerFn = Arc::new(|_| Box::pin(async { unreachable!("must not run on timeout") }));
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        ws.send(Message::Text(r#"{"id":"t1","cmd":"osascript","script":"slow"}"#.into())).await.unwrap();
+        let reply: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(reply, ReplyFrame::Error { id: "t1".into(), error: "denied by user".into() });
+        let _ = ws.close(None).await;
+    });
+
+    let client = tokio::spawn(async move {
+        let _ = run_ws_session(WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
+            instance_name: "p".into(), auto_approve: Arc::new(AtomicBool::new(false)), approval_tx, approval_timeout: Duration::from_millis(50), runner,
+            on_connected: None }).await;
+    });
+
+    let ApprovalEvent::Request(req) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
+        panic!("expected Request");
+    };
+    let req_id = req.req_id.clone();
+    let ApprovalEvent::Cancel(cancelled_id) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
+        panic!("expected Cancel");
+    };
+    assert_eq!(cancelled_id, req_id);
+    assert!(req.respond.is_closed());
+
+    tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    client.abort();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_osascript_executes_stdin() {
+    let out = solvebridge::exec::run_osascript(r#"return "solvebridge-ok""#).await.unwrap();
+    assert_eq!(out.returncode, 0);
+    assert_eq!(out.stdout.trim(), "solvebridge-ok");
+}

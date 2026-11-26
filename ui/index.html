@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Solvebridge — Approve Script</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 18px; display: flex; flex-direction: column; gap: 12px;
+      height: 100vh; background: Canvas; color: CanvasText;
+    }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    h1 { margin: 0; font-size: 15px; font-weight: 600; }
+    .badge {
+      font-size: 12px; padding: 2px 8px; border-radius: 999px;
+      background: rgba(99, 102, 241, 0.16); color: #6366f1; font-weight: 500;
+    }
+    .sub { margin: 0; font-size: 12.5px; opacity: 0.78; }
+    pre {
+      margin: 0; flex: 1; overflow: auto; padding: 12px; border-radius: 8px;
+      border: 1px solid rgba(128, 128, 128, 0.28);
+      background: rgba(128, 128, 128, 0.08);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+    }
+    footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .actions { display: flex; gap: 8px; }
+    button {
+      padding: 7px 14px; border-radius: 7px; border: 1px solid rgba(128, 128, 128, 0.35);
+      background: transparent; color: inherit; font-size: 13px; cursor: pointer;
+    }
+    button:hover { background: rgba(128, 128, 128, 0.12); }
+    button.primary {
+      background: #4f46e5; border-color: #4f46e5; color: #fff; font-weight: 500;
+    }
+    button.primary:hover { background: #4338ca; }
+    button.danger { color: #ef4444; border-color: rgba(239, 68, 68, 0.45); }
+    .queue { font-size: 12px; opacity: 0.7; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Run AppleScript on this Mac?</h1>
+    <span class="badge" id="inst-name">instance</span>
+  </header>
+  <p class="sub">Review the exact script requested by your Solveit instance before allowing execution.</p>
+  <pre id="script-body"></pre>
+  <footer>
+    <span class="queue" id="queue-info"></span>
+    <div class="actions">
+      <button class="danger" id="btn-deny">Deny</button>
+      <button id="btn-trust">Approve &amp; Auto-approve Instance</button>
+      <button class="primary" id="btn-approve">Approve</button>
+    </div>
+  </footer>
+  <script>
+    const { invoke } = window.__TAURI__.core;
+    const { listen } = window.__TAURI__.event;
+    let currentReqId = null;
+
+    async function refresh() {
+      const pending = await invoke("get_pending_approval");
+      if (!pending) {
+        currentReqId = null;
+        return;
+      }
+      currentReqId = pending.req_id;
+      document.getElementById("inst-name").textContent = pending.instance_name;
+      document.getElementById("script-body").textContent = pending.script;
+      document.getElementById("queue-info").textContent =
+        pending.queued > 1 ? `${pending.queued} requests waiting` : "";
+    }
+
+    async function decide(decision) {
+      if (!currentReqId) return;
+      const id = currentReqId;
+      currentReqId = null;
+      await invoke("respond_approval", { reqId: id, decision });
+      await refresh();
+    }
+
+    document.getElementById("btn-deny").addEventListener("click", () => decide("deny"));
+    document.getElementById("btn-approve").addEventListener("click", () => decide("approve"));
+    document.getElementById("btn-trust").addEventListener("click", () => decide("approve_and_trust"));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") decide("deny");
+      else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) decide("approve");
+    });
+
+    listen("approval-updated", () => refresh());
+    refresh();
+  </script>
+</body>
+</html>

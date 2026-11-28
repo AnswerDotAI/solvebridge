@@ -285,11 +285,11 @@ impl AppController {
     fn toggle_enable(&self, app: &AppHandle, inst_id: i64) {
         let disabled = {
             let mut st = self.state.lock().unwrap();
-            let now_disabled = if st.prefs.disabled_instances.contains(&inst_id) { st.prefs.disabled_instances.remove(&inst_id); false }
-            else { st.prefs.disabled_instances.insert(inst_id); true };
+            let Some(owned) = st.instances.iter().find(|i| i.id == inst_id).map(|i| i.owned) else { return; };
+            let now_enabled = st.prefs.toggle_enabled(inst_id, owned);
             let _ = st.prefs.save();
             self.sync_bridges(&mut st);
-            now_disabled
+            !now_enabled
         };
         if disabled { self.purge_pending(app, Some(inst_id)); }
         self.rebuild_tray(app);
@@ -313,11 +313,13 @@ impl AppController {
     }
 
     fn build_menu(&self, app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-        let (direct_url, signed_in, signing_in, lp_url, note, owned_instances, connected, prefs) = {
+        let (direct_url, signed_in, signing_in, lp_url, note, owned_instances, shared_instances, connected, prefs) = {
             let st = self.state.lock().unwrap();
-            let mut owned: Vec<InstanceInfo> = st.instances.iter().filter(|i| i.owned).cloned().collect();
-            owned.sort_by(|a, b| a.name.cmp(&b.name));
-            (st.direct_url.clone(), st.token.is_some(), st.signing_in, st.prefs.lp_url(), st.status_note.clone(), owned, st.connected.clone(), st.prefs.clone())
+            let (mut owned, mut shared): (Vec<InstanceInfo>, Vec<InstanceInfo>) = st.instances.iter().cloned().partition(|i| i.owned);
+            owned.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            shared.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            (st.direct_url.clone(), st.token.is_some(), st.signing_in, st.prefs.lp_url(), st.status_note.clone(), owned, shared, st.connected.clone(),
+                st.prefs.clone())
         };
 
         let menu = Menu::new(app)?;
@@ -340,20 +342,28 @@ impl AppController {
         if direct_url.is_none() && !signed_in {
             menu.append(&MenuItem::with_id(app, "sign_in", "Sign in with Solveit...", !signing_in, None::<&str>)?)?;
         } else {
-            if owned_instances.is_empty() { menu.append(&MenuItem::with_id(app, "no_instances", "No owned instances found", false, None::<&str>)?)?; } else {
-                for inst in &owned_instances {
-                    let enabled = prefs.is_enabled(inst.id);
-                    let auto = prefs.is_auto_approve(inst.id);
-                    let state_str = if !enabled { "paused" }
-                    else if connected.contains(&inst.id) { "connected" }
-                    else if inst.running { "connecting" }
-                    else { "stopped" };
-                    let dot = if connected.contains(&inst.id) { "●" } else { "○" };
-                    let label = format!("{dot} {} ({state_str})", inst.name);
-                    let sub = Submenu::new(app, label, true)?;
-                    sub.append(&CheckMenuItem::with_id(app, format!("enable:{}", inst.id), "Enabled", true, enabled, None::<&str>)?)?;
-                    sub.append(&CheckMenuItem::with_id(app, format!("auto:{}", inst.id), "Auto-approve osascript", true, auto, None::<&str>)?)?;
-                    menu.append(&sub)?;
+            let append_instance = |inst: &InstanceInfo| -> tauri::Result<()> {
+                let enabled = prefs.is_enabled(inst.id, inst.owned);
+                let auto = prefs.is_auto_approve(inst.id);
+                let state_str = if !enabled { "paused" }
+                else if connected.contains(&inst.id) { "connected" }
+                else if inst.running { "connecting" }
+                else { "stopped" };
+                let dot = if connected.contains(&inst.id) { "●" } else { "○" };
+                let label = format!("{dot} {} ({state_str})", inst.name);
+                let sub = Submenu::new(app, label, true)?;
+                sub.append(&CheckMenuItem::with_id(app, format!("enable:{}", inst.id), "Enabled", true, enabled, None::<&str>)?)?;
+                sub.append(&CheckMenuItem::with_id(app, format!("auto:{}", inst.id), "Auto-approve osascript", true, auto, None::<&str>)?)?;
+                menu.append(&sub)
+            };
+            if owned_instances.is_empty() && shared_instances.is_empty() {
+                menu.append(&MenuItem::with_id(app, "no_instances", "No instances found", false, None::<&str>)?)?;
+            } else {
+                for inst in &owned_instances { append_instance(inst)?; }
+                if !shared_instances.is_empty() {
+                    if !owned_instances.is_empty() { menu.append(&PredefinedMenuItem::separator(app)?)?; }
+                    menu.append(&MenuItem::with_id(app, "shared_header", "Shared with you", false, None::<&str>)?)?;
+                    for inst in &shared_instances { append_instance(inst)?; }
                 }
             }
             if direct_url.is_none() {

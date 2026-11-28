@@ -139,7 +139,7 @@ impl BridgeManager {
         status_tx: &mpsc::UnboundedSender<(i64, bool)>, runner: &RunnerFn) {
         let mut wanted = HashSet::new();
         for inst in instances {
-            if !inst.owned || !inst.running || !prefs.is_enabled(inst.id) { continue; }
+            if !inst.running || !prefs.is_enabled(inst.id, inst.owned) { continue; }
             let Some(url) = inst.url.as_deref() else { continue; };
             let Ok(ws_url) = http_to_ws_url(url, DEFAULT_CHAN) else { continue; };
             wanted.insert(inst.id);
@@ -155,7 +155,7 @@ impl BridgeManager {
             let ws_url_task = ws_url.clone();
             let cookie = token.to_string();
             let inst_id = inst.id;
-            let inst_name = inst.name.clone();
+            let inst_name = if inst.owned { inst.name.clone() } else { format!("{} (shared)", inst.name) };
             let auto_task = auto_flag.clone();
             let approval_tx = approval_tx.clone();
             let status_tx = status_tx.clone();

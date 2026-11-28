@@ -28,7 +28,7 @@ pub async fn fetch_instances_poll(
 
     let mut instances = payload.instances;
     for inst in &mut instances {
-        if !inst.owned || !inst.running { inst.url = None; continue; }
+        if !inst.running { inst.url = None; continue; }
         if inst.url.is_some() { if let Some(u) = &inst.url { url_cache.insert(inst.id, u.clone()); } continue; }
         if let Some(cached) = url_cache.get(&inst.id) { inst.url = Some(cached.clone()); continue; }
         // Only call /get_app on already-running instances since /get_app starts stopped ones.

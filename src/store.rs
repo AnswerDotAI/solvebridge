@@ -15,7 +15,8 @@ pub fn config_dir() -> PathBuf {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Prefs {
-    pub solve_lp_url: Option<String>, #[serde(default)] pub disabled_instances: HashSet<i64>, #[serde(default)] pub auto_approve_instances: HashSet<i64>
+    pub solve_lp_url: Option<String>, #[serde(default)] pub disabled_instances: HashSet<i64>, #[serde(default)] pub enabled_shared_instances: HashSet<i64>,
+    #[serde(default)] pub auto_approve_instances: HashSet<i64>
 }
 
 impl Prefs {
@@ -39,7 +40,16 @@ impl Prefs {
         raw.trim_end_matches('/').to_string()
     }
 
-    pub fn is_enabled(&self, id: i64) -> bool { !self.disabled_instances.contains(&id) }
+    pub fn is_enabled(&self, id: i64, owned: bool) -> bool {
+        if owned { !self.disabled_instances.contains(&id) } else { self.enabled_shared_instances.contains(&id) }
+    }
+
+    pub fn toggle_enabled(&mut self, id: i64, owned: bool) -> bool {
+        if owned {
+            if self.disabled_instances.remove(&id) { true } else { self.disabled_instances.insert(id); false }
+        } else if self.enabled_shared_instances.remove(&id) { false }
+        else { self.enabled_shared_instances.insert(id); true }
+    }
 
     pub fn is_auto_approve(&self, id: i64) -> bool { self.auto_approve_instances.contains(&id) }
 }

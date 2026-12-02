@@ -4,8 +4,6 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT_LP_URL: &str = "https://solve.it.com";
-#[cfg(target_os = "macos")] const KEYCHAIN_SERVICE: &str = "solvebridge";
-#[cfg(target_os = "macos")] const KEYCHAIN_ACCOUNT: &str = "solveit_cookie";
 
 pub fn config_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") && !xdg.is_empty() { return PathBuf::from(xdg).join("solvebridge"); }
@@ -54,28 +52,8 @@ impl Prefs {
     pub fn is_auto_approve(&self, id: i64) -> bool { self.auto_approve_instances.contains(&id) }
 }
 
-#[cfg(target_os = "macos")]
-pub fn load_token() -> Result<Option<String>, String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    match entry.get_password() { Ok(tok) if !tok.is_empty() => Ok(Some(tok)), Ok(_) | Err(keyring::Error::NoEntry) => Ok(None), Err(e) => Err(e.to_string()) }
-}
-
-#[cfg(target_os = "macos")]
-pub fn save_token(token: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    entry.set_password(token).map_err(|e| e.to_string())
-}
-
-#[cfg(target_os = "macos")]
-pub fn delete_token() -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    match entry.delete_credential() { Ok(()) | Err(keyring::Error::NoEntry) => Ok(()), Err(e) => Err(e.to_string()) }
-}
-
-#[cfg(not(target_os = "macos"))]
 fn token_path() -> PathBuf { config_dir().join("session") }
 
-#[cfg(not(target_os = "macos"))]
 pub fn load_token() -> Result<Option<String>, String> {
     match fs::read_to_string(token_path()) {
         Ok(raw) => { let trimmed = raw.trim().to_string(); Ok((!trimmed.is_empty()).then_some(trimmed)) }
@@ -83,7 +61,6 @@ pub fn load_token() -> Result<Option<String>, String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 pub fn save_token(token: &str) -> Result<(), String> {
     use std::io::Write;
     let path = token_path();
@@ -105,7 +82,6 @@ pub fn save_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
 pub fn delete_token() -> Result<(), String> {
     match fs::remove_file(token_path()) { Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
 }

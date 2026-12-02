@@ -9,8 +9,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::async_runtime::JoinHandle;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -161,7 +161,7 @@ impl BridgeManager {
             let status_tx = status_tx.clone();
             let runner = runner.clone();
 
-            let handle = tauri::async_runtime::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let mut backoff = Duration::from_secs(1);
                 let cb: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |connected| {
                     let _ = status_tx.send((inst_id, connected));

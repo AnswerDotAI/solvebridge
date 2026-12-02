@@ -143,3 +143,43 @@ async fn macos_osascript_executes_stdin() {
     assert_eq!(out.returncode, 0);
     assert_eq!(out.stdout.trim(), "solvebridge-ok");
 }
+
+#[test]
+fn menu_spec_and_click_parsing() {
+    use solvebridge::protocol::InstanceInfo;
+    use solvebridge::store::Prefs;
+    use solvebridge::{MenuAction, build_menu_spec};
+    use std::collections::HashSet;
+
+    let mut prefs = Prefs::default();
+    prefs.auto_approve_instances.insert(1);
+    let insts = vec![
+        InstanceInfo { id: 2, name: "team".into(), running: true, owned: false, url: None },
+        InstanceInfo { id: 1, name: "alpha".into(), running: true, owned: true, url: None },
+    ];
+    let connected = HashSet::from([1]);
+
+    let logged_out = build_menu_spec(None, false, false, "https://solve.it.com", None, &[], &HashSet::new(), &prefs);
+    assert_eq!(logged_out.title, "Solvebridge (not signed in)");
+    assert_eq!(logged_out.items.len(), 1);
+    assert_eq!(logged_out.items[0].id.as_deref(), Some("sign_in"));
+
+    let menu = build_menu_spec(None, true, false, "https://solve.it.com", None, &insts, &connected, &prefs);
+    assert_eq!(menu.title, "Solvebridge (1 connected)");
+    let alpha = &menu.items[0];
+    assert_eq!(alpha.title.as_deref(), Some("● alpha (connected)"));
+    let sub = alpha.items.as_ref().unwrap();
+    assert_eq!(sub[0].id.as_deref(), Some("enable:1"));
+    assert_eq!(sub[0].checked, Some(true));
+    assert_eq!(sub[1].id.as_deref(), Some("auto:1"));
+    assert_eq!(sub[1].checked, Some(true));
+    assert_eq!(menu.items[2].title.as_deref(), Some("Shared with you"));
+    assert_eq!(menu.items[3].title.as_deref(), Some("○ team (paused)"));
+
+    let json = serde_json::to_string(&menu).unwrap();
+    assert!(!json.contains('\n'));
+    assert_eq!(MenuAction::parse("sign_in"), Some(MenuAction::SignIn));
+    assert_eq!(MenuAction::parse("enable:42"), Some(MenuAction::ToggleEnable(42)));
+    assert_eq!(MenuAction::parse("auto:7"), Some(MenuAction::ToggleAutoApprove(7)));
+    assert_eq!(MenuAction::parse("unknown"), None);
+}

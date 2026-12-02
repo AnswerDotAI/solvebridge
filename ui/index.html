@@ -55,12 +55,9 @@
     </div>
   </footer>
   <script>
-    const { invoke } = window.__TAURI__.core;
-    const { listen } = window.__TAURI__.event;
     let currentReqId = null;
 
-    async function refresh() {
-      const pending = await invoke("get_pending_approval");
+    window.setPending = function(pending) {
       if (!pending) {
         currentReqId = null;
         return;
@@ -70,14 +67,13 @@
       document.getElementById("script-body").textContent = pending.script;
       document.getElementById("queue-info").textContent =
         pending.queued > 1 ? `${pending.queued} requests waiting` : "";
-    }
+    };
 
-    async function decide(decision) {
+    function decide(decision) {
       if (!currentReqId) return;
-      const id = currentReqId;
+      const req_id = currentReqId;
       currentReqId = null;
-      await invoke("respond_approval", { reqId: id, decision });
-      await refresh();
+      window.webkit.messageHandlers.imp.postMessage({ req_id, decision });
     }
 
     document.getElementById("btn-deny").addEventListener("click", () => decide("deny"));
@@ -87,9 +83,6 @@
       if (e.key === "Escape") decide("deny");
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) decide("approve");
     });
-
-    listen("approval-updated", () => refresh());
-    refresh();
   </script>
 </body>
 </html>

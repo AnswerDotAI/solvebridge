@@ -23,7 +23,7 @@ normalize_tag() {
 case "$os" in
     Darwin)
         platform="macos"
-        [ "$arch" = "arm64" ] || dief "macOS builds currently support Apple Silicon (arm64) only"
+        [ "$arch" = "arm64" ] || [ "$(sysctl -in hw.optional.arm64)" = 1 ] || dief "macOS builds currently support Apple Silicon (arm64) only"
         ;;
     Linux)
         platform="linux"
@@ -77,16 +77,6 @@ tar -C "${tmpdir}/pkg" -xzf "${tmpdir}/${asset}"
 bindir="${BINDIR:-${HOME}/.local/bin}"
 mkdir -p "$bindir"
 
-if [ "$platform" = "macos" ]; then
-    [ -d "${tmpdir}/pkg/Solvebridge.app" ] || dief "release archive is missing Solvebridge.app"
-    appdir="${APPDIR:-${HOME}/Applications}"
-    mkdir -p "$appdir"
-    rm -rf "${appdir}/Solvebridge.app"
-    cp -R "${tmpdir}/pkg/Solvebridge.app" "${appdir}/Solvebridge.app"
-    ln -sf "${appdir}/Solvebridge.app/Contents/MacOS/solvebridge" "${bindir}/solvebridge"
-    printf 'Installed %s/Solvebridge.app and linked %s/solvebridge\n' "$appdir" "$bindir"
-else
-    [ -f "${tmpdir}/pkg/solvebridge" ] || dief "release archive is missing solvebridge"
-    install -m 0755 "${tmpdir}/pkg/solvebridge" "${bindir}/solvebridge"
-    printf 'Installed %s to %s/solvebridge\n' "$asset" "$bindir"
-fi
+[ -f "${tmpdir}/pkg/solvebridge" ] || dief "release archive is missing solvebridge"
+install -m 0755 "${tmpdir}/pkg/solvebridge" "${bindir}/solvebridge"
+printf 'Installed %s to %s/solvebridge\n' "$asset" "$bindir"

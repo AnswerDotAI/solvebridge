@@ -1,0 +1,11 @@
+{
+  "id": "solvebridge",
+  "name": "Solvebridge",
+  "description": "Connect remote Solveit instances to local macOS AppleScript",
+  "kind": "plugin",
+  "asset": "solvebridge-{tag}-macos-arm64.tar.gz",
+  "sha256": "SHA256SUMS",
+  "bin": "solvebridge",
+  "args": [],
+  "permissions": ["automation:com.apple.systemevents"]
+}

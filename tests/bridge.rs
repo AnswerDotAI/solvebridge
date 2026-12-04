@@ -60,6 +60,16 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
         let pong: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(pong, ReplyFrame::Ping { id: "p1".into(), ok: true, platform: PLATFORM.into() });
 
+        ws.send(Message::Text(r#"{"id":"s1","cmd":"sdef","app":"../bad.app"}"#.into())).await.unwrap();
+        let bad_sdef: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert!(matches!(bad_sdef, ReplyFrame::Error { ref id, .. } if id == "s1"));
+        #[cfg(target_os = "macos")]
+        {
+            ws.send(Message::Text(r#"{"id":"s2","cmd":"sdef","app":"Finder"}"#.into())).await.unwrap();
+            let got: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert!(matches!(got, ReplyFrame::Exec { ref id, returncode: 0, ref stdout, .. } if id == "s2" && stdout.contains("<dictionary")));
+        }
+
         ws.send(Message::Text(r#"{"id":"d1","cmd":"osascript","script":"bad"}"#.into())).await.unwrap();
         let denied: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(denied, ReplyFrame::Error { id: "d1".into(), error: "denied by user".into() });
@@ -142,6 +152,33 @@ async fn macos_osascript_executes_stdin() {
     let out = solvebridge::exec::run_osascript(r#"return "solvebridge-ok""#).await.unwrap();
     assert_eq!(out.returncode, 0);
     assert_eq!(out.stdout.trim(), "solvebridge-ok");
+}
+
+#[tokio::test]
+async fn resolve_app_path_validation() {
+    use solvebridge::exec::resolve_app_path;
+    for bad in [
+        "", "   ", "Finder\n", "/etc/hosts", "/System/Library", "../Finder.app", "foo/Finder.app", "/Applications/../System/Library/CoreServices/Finder.app",
+        "~other/Foo.app", "..", r"a\b",
+    ] { assert!(resolve_app_path(bad).await.is_err(), "expected error for {bad:?}"); }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(resolve_app_path("Finder").await.unwrap().ends_with("Finder.app"));
+        assert!(resolve_app_path("StandardAdditions").await.unwrap().ends_with("StandardAdditions.osax"));
+        assert!(resolve_app_path("/System/Library/CoreServices/Finder.app").await.unwrap().ends_with("Finder.app"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_sdef_runs_and_expands_xinclude() {
+    let finder = solvebridge::exec::run_sdef("Finder").await.unwrap();
+    assert_eq!(finder.returncode, 0);
+    assert!(finder.stdout.contains("<dictionary"));
+
+    let se = solvebridge::exec::run_sdef("System Events").await.unwrap();
+    assert_eq!(se.returncode, 0);
+    assert!(se.stdout.contains("<dictionary") && !se.stdout.contains("xi:include") && se.stdout.contains(r#"name="make""#));
 }
 
 #[test]

@@ -21,7 +21,7 @@ pub struct HelloFrame { pub event: String, pub platform: String, pub app: String
 impl HelloFrame { pub fn current() -> Self { Self { event: "hello".into(), platform: PLATFORM.into(), app: APP_NAME.into() } } }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct IncomingFrame { pub id: Option<String>, pub cmd: Option<String>, pub script: Option<String> }
+pub struct IncomingFrame { pub id: Option<String>, pub cmd: Option<String>, pub script: Option<String>, pub app: Option<String> }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]

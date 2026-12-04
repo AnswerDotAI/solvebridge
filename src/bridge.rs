@@ -1,4 +1,4 @@
-use crate::exec::{ExecOutput, run_osascript};
+use crate::exec::{ExecOutput, run_osascript, run_sdef};
 use crate::protocol::{DEFAULT_CHAN, HelloFrame, IncomingFrame, InstanceInfo, PLATFORM, ReplyFrame, http_to_ws_url};
 use crate::store::Prefs;
 use futures_util::{SinkExt, StreamExt};
@@ -103,12 +103,13 @@ pub async fn run_ws_session(cfg: WsSessionConfig) -> Result<(), String> {
                                 }
                             };
                             if !allowed { send_reply(&out_tx, &ReplyFrame::Error { id, error: "denied by user".into() }); return; }
-                            let reply = match runner(script).await {
-                                Ok(out) => ReplyFrame::Exec { id, stdout: out.stdout, stderr: out.stderr, returncode: out.returncode },
-                                Err(error) => ReplyFrame::Error { id, error },
-                            };
-                            send_reply(&out_tx, &reply);
+                            send_reply(&out_tx, &exec_reply(id, runner(script).await));
                         });
+                    }
+                    "sdef" => {
+                        let app = msg.app.unwrap_or_default();
+                        let out_tx = out_tx.clone();
+                        handlers.spawn(async move { send_reply(&out_tx, &exec_reply(id, run_sdef(&app).await)); });
                     }
                     other => { send_reply(&out_tx, &ReplyFrame::Error { id, error: format!("unknown command `{other}`") }); }
                 }
@@ -126,6 +127,12 @@ pub async fn run_ws_session(cfg: WsSessionConfig) -> Result<(), String> {
 
 fn send_reply(out_tx: &mpsc::UnboundedSender<Message>, reply: &ReplyFrame) {
     if let Ok(raw) = serde_json::to_string(reply) { let _ = out_tx.send(Message::Text(raw.into())); }
+}
+
+fn exec_reply(id: String, res: Result<ExecOutput, String>) -> ReplyFrame {
+    match res {
+        Ok(out) => ReplyFrame::Exec { id, stdout: out.stdout, stderr: out.stderr, returncode: out.returncode }, Err(error) => ReplyFrame::Error { id, error }
+    }
 }
 
 struct ManagedConn { ws_url: String, auto_approve: Arc<AtomicBool>, handle: JoinHandle<()> }

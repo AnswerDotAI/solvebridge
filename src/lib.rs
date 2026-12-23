@@ -5,7 +5,7 @@ pub mod instances;
 pub mod protocol;
 pub mod store;
 
-use crate::bridge::{ApprovalDecision, ApprovalEvent, ApprovalRequest, BridgeManager, RunnerFn, default_runner};
+use crate::bridge::{ApprovalDecision, ApprovalEvent, ApprovalRequest, BridgeManager};
 use crate::instances::{InstanceFeedEvent, watch_instances};
 use crate::protocol::InstanceInfo;
 use crate::store::Prefs;
@@ -126,8 +126,7 @@ struct CoreState {
 }
 
 struct AppController {
-    client: reqwest::Client, runner: RunnerFn, refresh_notify: Arc<Notify>, approval_tx: mpsc::UnboundedSender<ApprovalEvent>,
-    status_tx: mpsc::UnboundedSender<(i64, bool)>, feed_tx: mpsc::UnboundedSender<InstanceFeedEvent>, menu_tx: mpsc::UnboundedSender<MenuSpec>,
+    client: reqwest::Client, refresh_notify: Arc<Notify>, feed_tx: mpsc::UnboundedSender<InstanceFeedEvent>, menu_tx: mpsc::UnboundedSender<MenuSpec>,
     pending: Mutex<VecDeque<ApprovalRequest>>, popup: Mutex<Option<PopupHandle>>, next_popup_id: AtomicU64, state: Mutex<CoreState>
 }
 
@@ -138,10 +137,10 @@ impl AppController {
         let prefs = Prefs::load();
         let direct_url = std::env::var("SOLVEIT_URL").ok().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
         let token = if direct_url.is_some() { None } else { store::load_token().ok().flatten() };
-        Self { client: reqwest::Client::new(), runner: default_runner(), refresh_notify: Arc::new(Notify::new()), approval_tx, status_tx, feed_tx, menu_tx,
-            pending: Mutex::new(VecDeque::new()), popup: Mutex::new(None), next_popup_id: AtomicU64::new(1), state: Mutex::new(CoreState { prefs, direct_url,
-                token, signing_in: false, status_note: None, instances: Vec::new(), connected: HashSet::new(), sign_in_task: None, watcher: None,
-                manager: BridgeManager::default() }) }
+        Self { client: reqwest::Client::new(), refresh_notify: Arc::new(Notify::new()), feed_tx, menu_tx, pending: Mutex::new(VecDeque::new()),
+            popup: Mutex::new(None), next_popup_id: AtomicU64::new(1), state: Mutex::new(CoreState { prefs, direct_url, token, signing_in: false,
+                status_note: None, instances: Vec::new(), connected: HashSet::new(), sign_in_task: None, watcher: None,
+                manager: BridgeManager::new(approval_tx, status_tx) }) }
     }
 
     fn emit_menu(&self) {
@@ -181,8 +180,8 @@ impl AppController {
     fn sync_bridges(&self, st: &mut CoreState) {
         let token = if st.direct_url.is_some() { Some(String::new()) } else { st.token.clone() };
         if let Some(token) = token {
-            let (instances, prefs) = (st.instances.clone(), st.prefs.clone());
-            st.manager.sync(&instances, &prefs, &token, &self.approval_tx, &self.status_tx, &self.runner);
+            let CoreState { manager, instances, prefs, .. } = st;
+            manager.sync(instances, prefs, &token);
         } else { st.manager.disconnect_all(); }
     }
 
@@ -230,9 +229,11 @@ impl AppController {
     fn pending_view(&self) -> Option<PendingApprovalView> {
         let mut q = self.pending.lock().unwrap();
         q.retain(|r| !r.respond.is_closed());
-        let front = q.front()?;
-        Some(PendingApprovalView { req_id: front.req_id.clone(), instance_id: front.instance_id, instance_name: front.instance_name.clone(),
-            script: front.script.clone(), queued: q.len() })
+        let ApprovalRequest { req_id, instance_id, script, .. } = q.front()?;
+        let st = self.state.lock().unwrap();
+        let instance_name = st.instances.iter().find(|i| i.id == *instance_id)
+            .map_or_else(|| "an instance".into(), |i| if i.owned { i.name.clone() } else { format!("{} (shared)", i.name) });
+        Some(PendingApprovalView { req_id: req_id.clone(), instance_id: *instance_id, instance_name, script: script.clone(), queued: q.len() })
     }
 
     fn sync_confirm_window(self: &Arc<Self>) {

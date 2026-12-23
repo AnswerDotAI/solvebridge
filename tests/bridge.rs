@@ -81,19 +81,20 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
         ws.send(Message::Text(r#"{"id":"a2","cmd":"osascript","script":"auto"}"#.into())).await.unwrap();
         let auto_ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(auto_ran, ReplyFrame::Exec { id: "a2".into(), stdout: "ran:auto".into(), stderr: String::new(), returncode: 0 });
-        let _ = ws.close(None).await;
     });
 
     let auto_clone = auto_approve.clone();
+    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
     let client = tokio::spawn(async move {
-        let _ = run_ws_session(WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, instance_name: "personal".into(),
-            auto_approve: auto_clone, approval_tx, approval_timeout: Duration::from_secs(5), runner, on_connected: None }).await;
+        // The peer drops the socket without a close handshake.
+        run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone, approval_tx,
+            approval_timeout: Duration::from_secs(5), runner, status_tx }).await.expect("a connection that opened is not a failure");
     });
 
     let ApprovalEvent::Request(req1) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
         panic!("expected Request");
     };
-    assert_eq!(req1.instance_name, "personal");
+    assert_eq!(req1.instance_id, 7);
     assert_eq!(req1.script, "bad");
     req1.respond.send(ApprovalDecision::Deny).unwrap();
 
@@ -105,7 +106,8 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     req2.respond.send(ApprovalDecision::Approve).unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
-    client.abort();
+    assert_eq!((status_rx.recv().await, status_rx.recv().await), (Some((7, true)), Some((7, false))));
+    client.await.unwrap();
     assert!(approval_rx.try_recv().is_err());
 }
 
@@ -127,9 +129,9 @@ async fn approval_timeout_emits_cancel_and_denies() {
     });
 
     let client = tokio::spawn(async move {
-        let _ = run_ws_session(WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
-            instance_name: "p".into(), auto_approve: Arc::new(AtomicBool::new(false)), approval_tx, approval_timeout: Duration::from_millis(50), runner,
-            on_connected: None }).await;
+        let _ = run_ws_session(&WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
+            auto_approve: Arc::new(AtomicBool::new(false)), approval_tx, approval_timeout: Duration::from_millis(50), runner,
+            status_tx: mpsc::unbounded_channel().0 }).await;
     });
 
     let ApprovalEvent::Request(req) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {

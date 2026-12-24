@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 pub async fn start_cli_login(client: &reqwest::Client, lp_url: &str) -> Result<(String, String), String> {
     let paircode = Uuid::new_v4().to_string();
-    let url = format!("{}/cli_login", lp_url.trim_end_matches('/'));
+    let url = format!("{lp_url}/cli_login");
     let resp = client.post(&url).form(&[("paircode", paircode.as_str())]).send().await.map_err(|e| format!("cli_login request failed: {e}"))?;
     let status = resp.status();
     let body = resp.text().await.map_err(|e| format!("cli_login body read failed: {e}"))?;
@@ -16,7 +16,7 @@ pub async fn start_cli_login(client: &reqwest::Client, lp_url: &str) -> Result<(
 }
 
 pub async fn poll_cli_token(client: &reqwest::Client, lp_url: &str, paircode: &str, poll_interval: Duration, max_wait: Duration) -> Result<String, String> {
-    let url = format!("{}/cli_token", lp_url.trim_end_matches('/'));
+    let url = format!("{lp_url}/cli_token");
     let deadline = Instant::now() + max_wait;
     loop {
         let resp = client.post(&url).form(&[("paircode", paircode)]).send().await.map_err(|e| format!("cli_token request failed: {e}"))?;

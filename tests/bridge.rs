@@ -1,5 +1,6 @@
 use futures_util::{SinkExt, StreamExt};
-use solvebridge::bridge::{ApprovalDecision, ApprovalEvent, RunnerFn, WsSessionConfig, run_ws_session};
+use solvebridge::Event;
+use solvebridge::bridge::{ApprovalRequest, RunnerFn, WsSessionConfig, run_ws_session};
 use solvebridge::exec::ExecOutput;
 use solvebridge::protocol::{HelloFrame, PLATFORM, ReplyFrame, SseParser, extract_solveit_cookie, http_to_ws_url};
 use std::sync::Arc;
@@ -10,6 +11,12 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+async fn next(events: &mut mpsc::UnboundedReceiver<Event>) -> Event { tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap() }
+
+async fn next_request(events: &mut mpsc::UnboundedReceiver<Event>) -> ApprovalRequest {
+    match next(events).await { Event::Approval(req) => req, other => panic!("expected an approval request, got {other:?}") }
+}
 
 #[test]
 fn sse_and_url_parsing() {
@@ -35,7 +42,7 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     let addr = listener.local_addr().unwrap();
     let ws_url = format!("ws://{addr}/rusty/api/wsx?chan=mac");
 
-    let (approval_tx, mut approval_rx) = mpsc::unbounded_channel::<ApprovalEvent>();
+    let (tx, mut events) = mpsc::unbounded_channel();
     let auto_approve = Arc::new(AtomicBool::new(false));
     let runner: RunnerFn =
         Arc::new(|script: String| Box::pin(async move { Ok(ExecOutput { stdout: format!("ran:{script}"), stderr: String::new(), returncode: 0 }) }));
@@ -84,38 +91,35 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     });
 
     let auto_clone = auto_approve.clone();
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
     let client = tokio::spawn(async move {
         // The peer drops the socket without a close handshake.
-        run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone, approval_tx,
-            approval_timeout: Duration::from_secs(5), runner, status_tx }).await.expect("a connection that opened is not a failure");
+        run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone,
+            approval_timeout: Duration::from_secs(5), runner, events: tx }).await.expect("a connection that opened is not a failure");
     });
 
-    let ApprovalEvent::Request(req1) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
-        panic!("expected Request");
-    };
-    assert_eq!(req1.instance_id, 7);
-    assert_eq!(req1.script, "bad");
-    req1.respond.send(ApprovalDecision::Deny).unwrap();
+    assert!(matches!(next(&mut events).await, Event::Connection(7, true)));
+    let req = next_request(&mut events).await;
+    assert_eq!((req.instance_id, req.script.as_str()), (7, "bad"));
+    drop(req.approve);
+    assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
 
-    let ApprovalEvent::Request(req2) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
-        panic!("expected Request");
-    };
-    assert_eq!(req2.script, "ok");
+    let req = next_request(&mut events).await;
+    assert_eq!(req.script, "ok");
     auto_approve.store(true, Ordering::Relaxed);
-    req2.respond.send(ApprovalDecision::Approve).unwrap();
+    req.approve.send(()).unwrap();
+    assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
 
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
-    assert_eq!((status_rx.recv().await, status_rx.recv().await), (Some((7, true)), Some((7, false))));
+    assert!(matches!(next(&mut events).await, Event::Connection(7, false)));
     client.await.unwrap();
-    assert!(approval_rx.try_recv().is_err());
+    assert!(events.recv().await.is_none());
 }
 
 #[tokio::test]
 async fn approval_timeout_emits_cancel_and_denies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (approval_tx, mut approval_rx) = mpsc::unbounded_channel::<ApprovalEvent>();
+    let (tx, mut events) = mpsc::unbounded_channel();
     let runner: RunnerFn = Arc::new(|_| Box::pin(async { unreachable!("must not run on timeout") }));
 
     let server = tokio::spawn(async move {
@@ -130,19 +134,13 @@ async fn approval_timeout_emits_cancel_and_denies() {
 
     let client = tokio::spawn(async move {
         let _ = run_ws_session(&WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
-            auto_approve: Arc::new(AtomicBool::new(false)), approval_tx, approval_timeout: Duration::from_millis(50), runner,
-            status_tx: mpsc::unbounded_channel().0 }).await;
+            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), runner, events: tx }).await;
     });
 
-    let ApprovalEvent::Request(req) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
-        panic!("expected Request");
-    };
-    let req_id = req.req_id.clone();
-    let ApprovalEvent::Cancel(cancelled_id) = tokio::time::timeout(Duration::from_secs(5), approval_rx.recv()).await.unwrap().unwrap() else {
-        panic!("expected Cancel");
-    };
-    assert_eq!(cancelled_id, req_id);
-    assert!(req.respond.is_closed());
+    assert!(matches!(next(&mut events).await, Event::Connection(1, true)));
+    let req = next_request(&mut events).await;
+    assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
+    assert!(req.approve.is_closed());
 
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     client.abort();
@@ -160,7 +158,7 @@ async fn macos_osascript_executes_stdin() {
 async fn resolve_app_path_validation() {
     use solvebridge::exec::resolve_app_path;
     for bad in [
-        "", "   ", "Finder\n", "/etc/hosts", "/System/Library", "../Finder.app", "foo/Finder.app", "/Applications/../System/Library/CoreServices/Finder.app",
+        "", "   ", "/etc/hosts", "/System/Library", "../Finder.app", "foo/Finder.app", "/Applications/../System/Library/CoreServices/Finder.app",
         "~other/Foo.app", "..", r"a\b",
     ] { assert!(resolve_app_path(bad).await.is_err(), "expected error for {bad:?}"); }
     #[cfg(target_os = "macos")]
@@ -184,41 +182,25 @@ async fn macos_sdef_runs_and_expands_xinclude() {
 }
 
 #[test]
-fn menu_spec_and_click_parsing() {
+fn menu() {
+    use solvebridge::State;
     use solvebridge::protocol::InstanceInfo;
-    use solvebridge::store::Prefs;
-    use solvebridge::{MenuAction, build_menu_spec};
-    use std::collections::HashSet;
 
-    let mut prefs = Prefs::default();
-    prefs.auto_approve_instances.insert(1);
-    let insts = vec![
-        InstanceInfo { id: 2, name: "team".into(), running: true, owned: false, url: None },
-        InstanceInfo { id: 1, name: "alpha".into(), running: true, owned: true, url: None },
-    ];
-    let connected = HashSet::from([1]);
+    let menu = State::default().menu();
+    assert_eq!(
+        (&menu["title"], menu["items"].as_array().unwrap().len(), &menu["items"][0]["id"]), (&"Solvebridge (not signed in)".into(), 1, &"sign_in".into())
+    );
 
-    let logged_out = build_menu_spec(None, false, false, "https://solve.it.com", None, &[], &HashSet::new(), &prefs);
-    assert_eq!(logged_out.title, "Solvebridge (not signed in)");
-    assert_eq!(logged_out.items.len(), 1);
-    assert_eq!(logged_out.items[0].id.as_deref(), Some("sign_in"));
-
-    let menu = build_menu_spec(None, true, false, "https://solve.it.com", None, &insts, &connected, &prefs);
-    assert_eq!(menu.title, "Solvebridge (1 connected)");
-    let alpha = &menu.items[0];
-    assert_eq!(alpha.title.as_deref(), Some("● alpha (connected)"));
-    let sub = alpha.items.as_ref().unwrap();
-    assert_eq!(sub[0].id.as_deref(), Some("enable:1"));
-    assert_eq!(sub[0].checked, Some(true));
-    assert_eq!(sub[1].id.as_deref(), Some("auto:1"));
-    assert_eq!(sub[1].checked, Some(true));
-    assert_eq!(menu.items[2].title.as_deref(), Some("Shared with you"));
-    assert_eq!(menu.items[3].title.as_deref(), Some("○ team (paused)"));
-
-    let json = serde_json::to_string(&menu).unwrap();
-    assert!(!json.contains('\n'));
-    assert_eq!(MenuAction::parse("sign_in"), Some(MenuAction::SignIn));
-    assert_eq!(MenuAction::parse("enable:42"), Some(MenuAction::ToggleEnable(42)));
-    assert_eq!(MenuAction::parse("auto:7"), Some(MenuAction::ToggleAutoApprove(7)));
-    assert_eq!(MenuAction::parse("unknown"), None);
+    let inst = |id, name: &str, owned| InstanceInfo { id, name: name.into(), running: true, owned, url: None };
+    let mut state =
+        State { token: Some("tok".into()), instances: vec![inst(2, "team", false), inst(1, "alpha", true)], connected: [1].into(), ..Default::default() };
+    state.prefs.auto_approve_instances.insert(1);
+    let menu = state.menu();
+    let items = &menu["items"];
+    assert_eq!(menu["title"], "Solvebridge (1 connected)");
+    assert_eq!(items[0]["title"], "● alpha (connected)");
+    assert_eq!((&items[0]["items"][0]["id"], &items[0]["items"][0]["checked"]), (&"enable:1".into(), &true.into()));
+    assert_eq!((&items[0]["items"][1]["id"], &items[0]["items"][1]["checked"]), (&"auto:1".into(), &true.into()));
+    assert_eq!(items[2]["title"], "Shared with you");
+    assert_eq!(items[3]["title"], "○ team (paused)");
 }

@@ -1,8 +1,8 @@
 use crate::exec::{ExecOutput, run_osascript, run_sdef};
 use crate::protocol::{DEFAULT_CHAN, HelloFrame, IncomingFrame, InstanceInfo, PLATFORM, ReplyFrame, http_to_ws_url};
 use crate::store::Prefs;
+use crate::{Event, Task};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,26 +10,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision { Approve, ApproveAndTrust, Deny }
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Sending on `approve` runs the script. Dropping it refuses.
+#[derive(Debug)]
+pub struct ApprovalRequest { pub req_id: String, pub instance_id: i64, pub script: String, pub approve: oneshot::Sender<()> }
 
-pub struct ApprovalRequest { pub req_id: String, pub instance_id: i64, pub script: String, pub respond: oneshot::Sender<ApprovalDecision> }
+/// Withdraws a request once it's settled or its session has gone
+struct Withdraw(String, mpsc::UnboundedSender<Event>);
 
-pub enum ApprovalEvent { Request(ApprovalRequest), Cancel(String) }
-
-struct CancelGuard { req_id: Option<String>, tx: mpsc::UnboundedSender<ApprovalEvent> }
-
-impl Drop for CancelGuard { fn drop(&mut self) { if let Some(id) = self.req_id.take() { let _ = self.tx.send(ApprovalEvent::Cancel(id)); } } }
+impl Drop for Withdraw { fn drop(&mut self) { let _ = self.1.send(Event::Cancel(std::mem::take(&mut self.0))); } }
 
 pub type RunnerFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ExecOutput, String>> + Send>> + Send + Sync>;
 
@@ -37,29 +33,26 @@ pub fn default_runner() -> RunnerFn { Arc::new(|script: String| Box::pin(async m
 
 #[derive(Clone)]
 pub struct WsSessionConfig {
-    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_tx: mpsc::UnboundedSender<ApprovalEvent>,
-    pub approval_timeout: Duration, pub runner: RunnerFn,
-    /// Told `(instance_id, connected)` when a session opens and when it ends.
-    pub status_tx: mpsc::UnboundedSender<(i64, bool)>,
+    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_timeout: Duration, pub runner: RunnerFn,
+    pub events: mpsc::UnboundedSender<Event>
 }
 
 struct ConnectedGuard<'a>(&'a WsSessionConfig);
 
-impl<'a> ConnectedGuard<'a> { fn new(cfg: &'a WsSessionConfig) -> Self { let _ = cfg.status_tx.send((cfg.instance_id, true)); Self(cfg) } }
+impl<'a> ConnectedGuard<'a> {
+    fn new(cfg: &'a WsSessionConfig) -> Self { let _ = cfg.events.send(Event::Connection(cfg.instance_id, true)); Self(cfg) }
+}
 
-impl Drop for ConnectedGuard<'_> { fn drop(&mut self) { let _ = self.0.status_tx.send((self.0.instance_id, false)); } }
+impl Drop for ConnectedGuard<'_> { fn drop(&mut self) { let _ = self.0.events.send(Event::Connection(self.0.instance_id, false)); } }
 
 /// Ask the user, unless this instance is trusted. No answer in time means no.
 async fn approved(cfg: &WsSessionConfig, script: &str) -> bool {
     if cfg.auto_approve.load(Ordering::Relaxed) { return true; }
-    let (respond, answer) = oneshot::channel();
+    let (approve, approval) = oneshot::channel();
     let req_id = Uuid::new_v4().to_string();
-    let mut cancel = CancelGuard { req_id: Some(req_id.clone()), tx: cfg.approval_tx.clone() };
-    let req = ApprovalRequest { req_id, instance_id: cfg.instance_id, script: script.into(), respond };
-    if cfg.approval_tx.send(ApprovalEvent::Request(req)).is_err() { return false; }
-    let Ok(Ok(decision)) = tokio::time::timeout(cfg.approval_timeout, answer).await else { return false };
-    cancel.req_id = None;
-    decision != ApprovalDecision::Deny
+    let _withdraw = Withdraw(req_id.clone(), cfg.events.clone());
+    let _ = cfg.events.send(Event::Approval(ApprovalRequest { req_id, instance_id: cfg.instance_id, script: script.into(), approve }));
+    matches!(tokio::time::timeout(cfg.approval_timeout, approval).await, Ok(Ok(())))
 }
 
 /// Serve one connection until it ends. `Err` means it never opened.
@@ -123,45 +116,38 @@ fn exec_reply(id: String, res: Result<ExecOutput, String>) -> ReplyFrame {
     }
 }
 
-struct ManagedConn { ws_url: String, auto_approve: Arc<AtomicBool>, handle: JoinHandle<()> }
-
-pub struct BridgeManager {
-    conns: HashMap<i64, ManagedConn>, approval_tx: mpsc::UnboundedSender<ApprovalEvent>, status_tx: mpsc::UnboundedSender<(i64, bool)>, runner: RunnerFn
+/// Run `session` for ever. The wait doubles up to 15 seconds while sessions fail to open, and starts again after one that did.
+pub(crate) async fn keep_open<F: Future<Output = Result<(), E>>, E>(session: impl Fn() -> F) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        if session().await.is_ok() { wait = Duration::from_secs(1); }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(15));
+    }
 }
 
-impl BridgeManager {
-    pub fn new(approval_tx: mpsc::UnboundedSender<ApprovalEvent>, status_tx: mpsc::UnboundedSender<(i64, bool)>) -> Self {
-        Self { conns: HashMap::new(), approval_tx, status_tx, runner: default_runner() }
-    }
+struct ManagedConn { ws_url: String, auto_approve: Arc<AtomicBool>, _session: Task }
 
+pub struct BridgeManager { conns: HashMap<i64, ManagedConn>, events: mpsc::UnboundedSender<Event> }
+
+impl BridgeManager {
+    pub fn new(events: mpsc::UnboundedSender<Event>) -> Self { Self { conns: HashMap::new(), events } }
+
+    /// Connect to each enabled running instance and drop every other connection. A dropped session reports that it ended and withdraws its requests.
     pub fn sync(&mut self, instances: &[InstanceInfo], prefs: &Prefs, token: &str) {
         let wanted: HashMap<i64, String> = instances.iter().filter(|i| i.running && prefs.is_enabled(i.id, i.owned))
             .filter_map(|i| Some((i.id, http_to_ws_url(i.url.as_deref()?, DEFAULT_CHAN).ok()?))).collect();
-        // An aborted session reports its own disconnection and cancels its approvals.
-        self.conns.retain(|id, conn| {
-            let keep = wanted.get(id) == Some(&conn.ws_url);
-            if !keep { conn.handle.abort(); }
-            keep
-        });
+        self.conns.retain(|id, conn| wanted.get(id) == Some(&conn.ws_url));
         for (id, ws_url) in wanted {
             let auto = prefs.is_auto_approve(id);
             if let Some(conn) = self.conns.get(&id) { conn.auto_approve.store(auto, Ordering::Relaxed); continue; }
             let auto_approve = Arc::new(AtomicBool::new(auto));
             let cfg = WsSessionConfig { ws_url: ws_url.clone(), cookie: token.into(), instance_id: id, auto_approve: auto_approve.clone(),
-                approval_tx: self.approval_tx.clone(), approval_timeout: APPROVAL_TIMEOUT, runner: self.runner.clone(), status_tx: self.status_tx.clone() };
-            let handle = tokio::spawn(async move {
-                let mut backoff = Duration::from_secs(1);
-                loop {
-                    if run_ws_session(&cfg).await.is_ok() { backoff = Duration::from_secs(1); }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(15));
-                }
-            });
-            self.conns.insert(id, ManagedConn { ws_url, auto_approve, handle });
+                approval_timeout: APPROVAL_TIMEOUT, runner: default_runner(), events: self.events.clone() };
+            let session = Task::spawn(async move { keep_open(|| run_ws_session(&cfg)).await });
+            self.conns.insert(id, ManagedConn { ws_url, auto_approve, _session: session });
         }
     }
 
-    pub fn set_auto_approve(&self, id: i64, enabled: bool) { if let Some(conn) = self.conns.get(&id) { conn.auto_approve.store(enabled, Ordering::Relaxed); } }
-
-    pub fn disconnect_all(&mut self) { for (_, conn) in self.conns.drain() { conn.handle.abort(); } }
+    pub fn disconnect_all(&mut self) { self.conns.clear(); }
 }

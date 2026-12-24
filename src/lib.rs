@@ -5,517 +5,314 @@ pub mod instances;
 pub mod protocol;
 pub mod store;
 
-use crate::bridge::{ApprovalDecision, ApprovalEvent, ApprovalRequest, BridgeManager};
-use crate::instances::{InstanceFeedEvent, watch_instances};
+use crate::bridge::{ApprovalRequest, BridgeManager};
+use crate::instances::watch_instances;
 use crate::protocol::InstanceInfo;
-use crate::store::Prefs;
+use crate::store::{Prefs, toggle};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc::{self, UnboundedSender}, watch};
+use tokio::task::AbortHandle;
 
 const CONFIRM_HTML: &str = include_str!("../ui/index.html");
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuItem {
-    #[serde(skip_serializing_if = "Option::is_none")] pub sep: Option<bool>, #[serde(skip_serializing_if = "Option::is_none")] pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub id: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub checked: Option<bool>, #[serde(skip_serializing_if = "Option::is_none")]
-    pub items: Option<Vec<MenuItem>>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice { Approve, ApproveAndTrust, Deny }
+
+#[derive(Debug, Deserialize)]
+pub struct Decision { req_id: String, decision: Choice }
+
+/// Everything that can change the menu or the approval window
+#[derive(Debug)]
+pub enum Event {
+    Snapshot(Vec<InstanceInfo>),
+    Instance(InstanceInfo),
+    AuthExpired,
+    Note(String),
+    SignedIn(Result<String, String>),
+    /// `(instance_id, connected)`, sent when a session opens and when it ends
+    Connection(i64, bool),
+    Approval(ApprovalRequest),
+    Cancel(String),
+    Decision(Decision),
+    /// The approval window has gone. True if the user closed it.
+    WindowClosed(bool),
 }
 
-impl MenuItem {
-    pub fn sep() -> Self { Self { sep: Some(true), ..Default::default() } }
-    pub fn label(title: impl Into<String>) -> Self { Self { title: Some(title.into()), enabled: Some(false), ..Default::default() } }
-    pub fn action(id: impl Into<String>, title: impl Into<String>, enabled: bool) -> Self {
-        Self { id: Some(id.into()), title: Some(title.into()), enabled: Some(enabled), ..Default::default() }
-    }
-    pub fn check(id: impl Into<String>, title: impl Into<String>, checked: bool) -> Self {
-        Self { id: Some(id.into()), title: Some(title.into()), enabled: Some(true), checked: Some(checked), ..Default::default() }
-    }
-    pub fn submenu(title: impl Into<String>, items: Vec<MenuItem>) -> Self { Self { title: Some(title.into()), items: Some(items), ..Default::default() } }
+/// A background task that stops when dropped
+pub struct Task(AbortHandle);
+
+impl Task { pub fn spawn(task: impl Future<Output: Send> + Send + 'static) -> Self { Self(tokio::spawn(task).abort_handle()) } }
+
+impl Drop for Task { fn drop(&mut self) { self.0.abort(); } }
+
+fn label(title: impl Into<String>) -> Value { json!({ "title": title.into(), "enabled": false }) }
+fn action(id: &str, title: &str, enabled: bool) -> Value { json!({ "id": id, "title": title, "enabled": enabled }) }
+fn check(id: String, title: &str, checked: bool) -> Value { json!({ "id": id, "title": title, "enabled": true, "checked": checked }) }
+
+/// What the menu shows
+#[derive(Default)]
+pub struct State {
+    pub prefs: Prefs, pub direct_url: Option<String>, pub token: Option<String>, pub sign_in: Option<Task>, pub note: Option<String>,
+    pub instances: Vec<InstanceInfo>, pub connected: HashSet<i64>
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuSpec { pub title: String, pub items: Vec<MenuItem> }
+impl State {
+    /// Imp's menu, in the JSON it reads
+    pub fn menu(&self) -> Value {
+        let (direct, lp_url) = (self.direct_url.as_deref(), self.prefs.lp_url());
+        let title = if direct.is_some() {
+            format!("Solvebridge — Direct ({})", if self.connected.contains(&0) { "connected" } else { "disconnected" })
+        } else if self.sign_in.is_some() { "Solvebridge — Signing in...".into() }
+        else if self.token.is_some() { format!("Solvebridge ({} connected)", self.connected.len()) }
+        else { "Solvebridge (not signed in)".into() };
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ClickEvent { pub click: String }
+        let mut items = Vec::new();
+        if let Some(url) = direct { items.push(label(format!("Target: {url}"))); }
+        else if lp_url != store::DEFAULT_LP_URL { items.push(label(format!("Server: {lp_url}"))); }
+        if let Some(note) = &self.note { items.push(label(note.char_indices().nth(72).map_or(note.clone(), |(end, _)| format!("{}...", &note[..end])))); }
+        if !items.is_empty() { items.push(json!({ "sep": true })); }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuAction { SignIn, SignOut, Refresh, ToggleEnable(i64), ToggleAutoApprove(i64) }
-
-impl MenuAction {
-    pub fn parse(id: &str) -> Option<Self> {
-        match id {
-            "sign_in" => Some(Self::SignIn), "sign_out" => Some(Self::SignOut), "refresh" => Some(Self::Refresh), _ => id.strip_prefix("enable:")
-                .and_then(|s| s.parse().ok()).map(Self::ToggleEnable)
-                .or_else(|| id.strip_prefix("auto:").and_then(|s| s.parse().ok()).map(Self::ToggleAutoApprove))
-        }
-    }
-}
-
-pub fn build_menu_spec(
-    direct_url: Option<&str>, signed_in: bool, signing_in: bool, lp_url: &str, note: Option<&str>, instances: &[InstanceInfo], connected: &HashSet<i64>,
-    prefs: &Prefs) -> MenuSpec {
-    let title = if direct_url.is_some() {
-        format!("Solvebridge — Direct ({})", if connected.contains(&0) { "connected" } else { "disconnected" })
-    } else if signing_in { "Solvebridge — Signing in...".into() }
-    else if signed_in { format!("Solvebridge ({} connected)", connected.len()) }
-    else { "Solvebridge (not signed in)".into() };
-
-    let mut items = Vec::new();
-    if let Some(url) = direct_url { items.push(MenuItem::label(format!("Target: {url}"))); }
-    else if lp_url != store::DEFAULT_LP_URL { items.push(MenuItem::label(format!("Server: {lp_url}"))); }
-    if let Some(note) = note {
-        let short = if note.chars().count() > 72 { format!("{}...", note.chars().take(69).collect::<String>()) } else { note.to_string() };
-        items.push(MenuItem::label(short));
-    }
-    if !items.is_empty() { items.push(MenuItem::sep()); }
-
-    if direct_url.is_none() && !signed_in { items.push(MenuItem::action("sign_in", "Sign in with Solveit...", !signing_in)); } else {
-        let (mut owned, mut shared): (Vec<&InstanceInfo>, Vec<&InstanceInfo>) = instances.iter().partition(|i| i.owned);
-        owned.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        shared.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        let mk_inst = |inst: &InstanceInfo| {
-            let en = prefs.is_enabled(inst.id, inst.owned);
-            let auto = prefs.is_auto_approve(inst.id);
-            let state = if !en { "paused" } else if connected.contains(&inst.id) { "connected" } else if inst.running { "connecting" } else { "stopped" };
-            let dot = if connected.contains(&inst.id) { "●" } else { "○" };
-            MenuItem::submenu(format!("{dot} {} ({state})", inst.name), vec![
-                MenuItem::check(format!("enable:{}", inst.id), "Enabled", en), MenuItem::check(format!("auto:{}", inst.id), "Auto-approve osascript", auto),
-            ])
-        };
-        if owned.is_empty() && shared.is_empty() { items.push(MenuItem::label("No instances found")); } else {
-            items.extend(owned.iter().map(|i| mk_inst(i)));
-            if !shared.is_empty() {
-                if !owned.is_empty() { items.push(MenuItem::sep()); }
-                items.push(MenuItem::label("Shared with you"));
-                items.extend(shared.iter().map(|i| mk_inst(i)));
+        if direct.is_none() && self.token.is_none() { items.push(action("sign_in", "Sign in with Solveit...", self.sign_in.is_none())); } else {
+            let mut instances: Vec<_> = self.instances.iter().collect();
+            instances.sort_by_key(|&i| (!i.owned, &i.name, i.id));
+            if instances.is_empty() { items.push(label("No instances found")); }
+            for group in instances.chunk_by(|a, b| a.owned == b.owned) {
+                if !group[0].owned {
+                    if group.len() < instances.len() { items.push(json!({ "sep": true })); }
+                    items.push(label("Shared with you"));
+                }
+                items.extend(group.iter().map(|i| self.instance_menu(i)));
+            }
+            if direct.is_none() {
+                items.extend([json!({ "sep": true }), action("refresh", "Refresh Instances", true), action("sign_out", "Sign out", true)]);
             }
         }
-        if direct_url.is_none() {
-            items.push(MenuItem::sep());
-            items.push(MenuItem::action("refresh", "Refresh Instances", true));
-            items.push(MenuItem::action("sign_out", "Sign out", true));
-        }
+        json!({ "title": title, "items": items })
     }
-    MenuSpec { title, items }
+
+    fn instance_menu(&self, inst: &InstanceInfo) -> Value {
+        let (enabled, connected) = (self.prefs.is_enabled(inst.id, inst.owned), self.connected.contains(&inst.id));
+        let state = if !enabled { "paused" } else if connected { "connected" } else if inst.running { "connecting" } else { "stopped" };
+        json!({ "title": format!("{} {} ({state})", if connected { "●" } else { "○" }, inst.name), "items": [
+            check(format!("enable:{}", inst.id), "Enabled", enabled),
+            check(format!("auto:{}", inst.id), "Auto-approve osascript", self.prefs.is_auto_approve(inst.id)),
+        ] })
+    }
 }
 
-#[derive(Clone, Serialize)]
-struct PendingApprovalView { req_id: String, instance_id: i64, instance_name: String, script: String, queued: usize }
+/// The request shown in the approval window
+#[derive(Clone, PartialEq, Serialize)]
+struct Pending { req_id: String, instance_name: String, script: String, queued: usize }
 
-#[derive(Deserialize)]
-struct ImpWebEvent { kind: String, #[serde(default)] value: Option<serde_json::Value> }
-
-#[derive(Deserialize)]
-struct PopupDecision { req_id: String, decision: ApprovalDecision }
-
-struct PopupHandle { id: u64, tx: mpsc::UnboundedSender<Option<PendingApprovalView>> }
-
-struct CoreState {
-    prefs: Prefs, direct_url: Option<String>, token: Option<String>, signing_in: bool, status_note: Option<String>, instances: Vec<InstanceInfo>,
-    connected: HashSet<i64>, sign_in_task: Option<JoinHandle<()>>, watcher: Option<JoinHandle<()>>, manager: BridgeManager
+struct App {
+    state: State, client: reqwest::Client, events: UnboundedSender<Event>, bridges: BridgeManager, watcher: Option<Task>, pending: VecDeque<ApprovalRequest>,
+    window: Option<watch::Sender<Pending>>
 }
 
-struct AppController {
-    client: reqwest::Client, refresh_notify: Arc<Notify>, feed_tx: mpsc::UnboundedSender<InstanceFeedEvent>, menu_tx: mpsc::UnboundedSender<MenuSpec>,
-    pending: Mutex<VecDeque<ApprovalRequest>>, popup: Mutex<Option<PopupHandle>>, next_popup_id: AtomicU64, state: Mutex<CoreState>
-}
-
-impl AppController {
-    fn new(
-        approval_tx: mpsc::UnboundedSender<ApprovalEvent>, status_tx: mpsc::UnboundedSender<(i64, bool)>, feed_tx: mpsc::UnboundedSender<InstanceFeedEvent>,
-        menu_tx: mpsc::UnboundedSender<MenuSpec>) -> Self {
-        let prefs = Prefs::load();
+impl App {
+    fn new(events: UnboundedSender<Event>) -> Self {
         let direct_url = std::env::var("SOLVEIT_URL").ok().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
-        let token = if direct_url.is_some() { None } else { store::load_token().ok().flatten() };
-        Self { client: reqwest::Client::new(), refresh_notify: Arc::new(Notify::new()), feed_tx, menu_tx, pending: Mutex::new(VecDeque::new()),
-            popup: Mutex::new(None), next_popup_id: AtomicU64::new(1), state: Mutex::new(CoreState { prefs, direct_url, token, signing_in: false,
-                status_note: None, instances: Vec::new(), connected: HashSet::new(), sign_in_task: None, watcher: None,
-                manager: BridgeManager::new(approval_tx, status_tx) }) }
+        let token = if direct_url.is_some() { None } else { store::load_token() };
+        Self { state: State { prefs: Prefs::load(), direct_url, token, ..Default::default() }, client: reqwest::Client::new(),
+            bridges: BridgeManager::new(events.clone()), events, watcher: None, pending: VecDeque::new(), window: None }
     }
 
-    fn emit_menu(&self) {
-        let menu = {
-            let st = self.state.lock().unwrap();
-            build_menu_spec(
-                st.direct_url.as_deref(), st.token.is_some(), st.signing_in, &st.prefs.lp_url(), st.status_note.as_deref(), &st.instances, &st.connected,
-                &st.prefs)
-        };
-        let _ = self.menu_tx.send(menu);
-    }
-
-    fn start_watcher(&self) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(h) = st.watcher.take() { h.abort(); }
+    fn watch(&mut self) {
+        let st = &mut self.state;
         if let Some(url) = st.direct_url.clone() {
             st.instances = vec![InstanceInfo { id: 0, name: "local".into(), running: true, owned: true, url: Some(url) }];
-            self.sync_bridges(&mut st);
-            drop(st);
-            self.emit_menu();
-            return;
+            self.sync_bridges();
+        } else if let Some(token) = st.token.clone() {
+            self.watcher = Some(Task::spawn(watch_instances(self.client.clone(), st.prefs.lp_url(), token, self.events.clone())));
         }
-        let Some(token) = st.token.clone() else {
-            st.manager.disconnect_all();
-            st.instances.clear();
-            st.connected.clear();
-            drop(st);
-            self.emit_menu();
-            return;
-        };
-        let (lp_url, client, refresh, feed_tx) = (st.prefs.lp_url(), self.client.clone(), self.refresh_notify.clone(), self.feed_tx.clone());
-        st.watcher = Some(tokio::spawn(async move { watch_instances(client, lp_url, token, refresh, feed_tx).await; }));
-        drop(st);
-        self.emit_menu();
     }
 
-    fn sync_bridges(&self, st: &mut CoreState) {
-        let token = if st.direct_url.is_some() { Some(String::new()) } else { st.token.clone() };
-        if let Some(token) = token {
-            let CoreState { manager, instances, prefs, .. } = st;
-            manager.sync(instances, prefs, &token);
-        } else { st.manager.disconnect_all(); }
+    fn sync_bridges(&mut self) {
+        let st = &self.state;
+        let token = if st.direct_url.is_some() { Some("") } else { st.token.as_deref() };
+        if let Some(token) = token { self.bridges.sync(&st.instances, &st.prefs, token); }
     }
 
-    fn handle_feed_event(self: &Arc<Self>, event: InstanceFeedEvent) {
-        let mut purge_all = false;
-        let mut st = self.state.lock().unwrap();
-        match event {
-            InstanceFeedEvent::Snapshot(list) => {
-                st.status_note = None;
-                st.instances = list;
-                self.sync_bridges(&mut st);
-            }
-            InstanceFeedEvent::Upsert(inst) => {
-                st.status_note = None;
-                if let Some(slot) = st.instances.iter_mut().find(|i| i.id == inst.id) { *slot = inst; }
-                else { st.instances.push(inst); }
-                self.sync_bridges(&mut st);
-            }
-            InstanceFeedEvent::AuthExpired => {
-                let _ = store::delete_token();
-                st.token = None;
-                st.status_note = Some("Session expired — sign in again".into());
-                st.instances.clear();
-                st.connected.clear();
-                if let Some(h) = st.watcher.take() { h.abort(); }
-                st.manager.disconnect_all();
-                purge_all = true;
-            }
-            InstanceFeedEvent::FeedError(msg) => { st.status_note = Some(msg); }
-        }
-        drop(st);
-        if purge_all { self.purge_pending(None); }
-        self.emit_menu();
+    fn save_prefs(&mut self) {
+        if let Err(e) = self.state.prefs.save() { eprintln!("solvebridge: failed to save preferences: {e}"); }
+        self.sync_bridges();
     }
 
-    fn handle_conn_status(self: &Arc<Self>, inst_id: i64, is_connected: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            if is_connected { st.connected.insert(inst_id); } else { st.connected.remove(&inst_id); }
-        }
-        if !is_connected { self.purge_pending(Some(inst_id)); }
-        self.emit_menu();
-    }
-
-    fn pending_view(&self) -> Option<PendingApprovalView> {
-        let mut q = self.pending.lock().unwrap();
-        q.retain(|r| !r.respond.is_closed());
-        let ApprovalRequest { req_id, instance_id, script, .. } = q.front()?;
-        let st = self.state.lock().unwrap();
-        let instance_name = st.instances.iter().find(|i| i.id == *instance_id)
-            .map_or_else(|| "an instance".into(), |i| if i.owned { i.name.clone() } else { format!("{} (shared)", i.name) });
-        Some(PendingApprovalView { req_id: req_id.clone(), instance_id: *instance_id, instance_name, script: script.clone(), queued: q.len() })
-    }
-
-    fn sync_confirm_window(self: &Arc<Self>) {
-        let Some(view) = self.pending_view() else { if let Some(h) = self.popup.lock().unwrap().take() { let _ = h.tx.send(None); } return; };
-        let mut slot = self.popup.lock().unwrap();
-        if let Some(h) = slot.as_ref() && h.tx.send(Some(view.clone())).is_ok() { return; }
-        let id = self.next_popup_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        *slot = Some(PopupHandle { id, tx });
-        drop(slot);
-        let ctrl = self.clone();
-        tokio::spawn(async move { run_confirm_popup(ctrl, id, view, rx).await; });
-    }
-
-    fn purge_pending(self: &Arc<Self>, instance_id: Option<i64>) {
-        let removed: Vec<ApprovalRequest> = {
-            let mut q = self.pending.lock().unwrap();
-            let (mut kept, mut dropped) = (VecDeque::with_capacity(q.len()), Vec::new());
-            while let Some(req) = q.pop_front() {
-                if req.respond.is_closed() || instance_id.is_none_or(|id| req.instance_id == id) { dropped.push(req); } else { kept.push_back(req); }
-            }
-            *q = kept;
-            dropped
-        };
-        for req in removed { let _ = req.respond.send(ApprovalDecision::Deny); }
-        self.sync_confirm_window();
-    }
-
-    fn handle_approval_event(self: &Arc<Self>, event: ApprovalEvent) {
-        match event {
-            ApprovalEvent::Request(req) => {
-                let mut q = self.pending.lock().unwrap();
-                q.retain(|r| !r.respond.is_closed());
-                q.push_back(req);
-            }
-            ApprovalEvent::Cancel(req_id) => {
-                let mut q = self.pending.lock().unwrap();
-                q.retain(|r| r.req_id != req_id && !r.respond.is_closed());
-            }
-        }
-        self.sync_confirm_window();
-    }
-
-    fn resolve_approval(self: &Arc<Self>, req_id: Option<&str>, decision: ApprovalDecision) {
-        let removed = {
-            let mut q = self.pending.lock().unwrap();
-            q.retain(|r| !r.respond.is_closed());
-            match req_id { Some(id) => q.iter().position(|r| r.req_id == id).and_then(|i| q.remove(i)), None => q.pop_front() }
-        };
-        if let Some(req) = removed {
-            if decision == ApprovalDecision::ApproveAndTrust {
-                let mut st = self.state.lock().unwrap();
-                st.prefs.auto_approve_instances.insert(req.instance_id);
-                let _ = st.prefs.save();
-                st.manager.set_auto_approve(req.instance_id, true);
-                drop(st);
-                self.emit_menu();
-            }
-            let _ = req.respond.send(decision);
-        }
-        self.sync_confirm_window();
-    }
-
-    fn sign_in(self: &Arc<Self>) {
-        let lp_url = {
-            let mut st = self.state.lock().unwrap();
-            if st.signing_in { return; }
-            st.signing_in = true;
-            st.status_note = Some("Opening browser for sign-in...".into());
-            st.prefs.lp_url()
-        };
-        self.emit_menu();
-
-        let ctrl = self.clone();
-        let handle = tokio::spawn(async move {
-            let res = async {
-                let (paircode, url) = auth::start_cli_login(&ctrl.client, &lp_url).await?;
+    fn sign_in(&mut self) {
+        self.state.note = Some("Opening browser for sign-in...".into());
+        let (client, lp_url, events) = (self.client.clone(), self.state.prefs.lp_url(), self.events.clone());
+        self.state.sign_in = Some(Task::spawn(async move {
+            let token = async {
+                let (paircode, url) = auth::start_cli_login(&client, &lp_url).await?;
                 open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
-                { ctrl.state.lock().unwrap().status_note = Some("Waiting for browser sign-in...".into()); }
-                ctrl.emit_menu();
-                auth::poll_cli_token(&ctrl.client, &lp_url, &paircode, Duration::from_secs(2), Duration::from_secs(600)).await
+                let _ = events.send(Event::Note("Waiting for browser sign-in...".into()));
+                auth::poll_cli_token(&client, &lp_url, &paircode, Duration::from_secs(2), Duration::from_secs(600)).await
             }.await;
-            let res = res.and_then(|tok| store::save_token(&tok).map(|()| tok).map_err(|e| format!("Failed to save token: {e}")));
-            {
-                let mut st = ctrl.state.lock().unwrap();
-                st.signing_in = false;
-                st.sign_in_task = None;
-                match &res {
-                    Ok(tok) => {
-                        st.status_note = None;
-                        st.token = Some(tok.clone());
-                    }
-                    Err(e) => st.status_note = Some(e.clone()),
+            let _ = events.send(Event::SignedIn(token));
+        }));
+    }
+
+    /// Sessions cancel their own approvals as they stop.
+    fn sign_out(&mut self) {
+        store::delete_token();
+        self.state = State { prefs: std::mem::take(&mut self.state.prefs), ..Default::default() };
+        self.watcher = None;
+        self.bridges.disconnect_all();
+    }
+
+    fn click(&mut self, id: &str) {
+        let (action, inst) = id.split_once(':').map_or((id, None), |(action, inst)| (action, inst.parse().ok()));
+        match (action, inst) {
+            ("sign_in", _) => self.sign_in(),
+            ("sign_out", _) => self.sign_out(),
+            ("refresh", _) => self.watch(),
+            ("enable", Some(id)) => {
+                if let Some(inst) = self.state.instances.iter().find(|i| i.id == id) {
+                    self.state.prefs.toggle_enabled(id, inst.owned);
+                    self.save_prefs();
                 }
             }
-            if res.is_ok() { ctrl.start_watcher(); } else { ctrl.emit_menu(); }
+            ("auto", Some(id)) => {
+                toggle(&mut self.state.prefs.auto_approve_instances, id);
+                self.save_prefs();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle(&mut self, event: Event) {
+        let st = &mut self.state;
+        match event {
+            Event::Snapshot(instances) => {
+                (st.note, st.instances) = (None, instances);
+                self.sync_bridges();
+            }
+            Event::Instance(inst) => {
+                st.note = None;
+                match st.instances.iter_mut().find(|i| i.id == inst.id) { Some(slot) => *slot = inst, None => st.instances.push(inst) }
+                self.sync_bridges();
+            }
+            Event::AuthExpired => {
+                self.sign_out();
+                self.state.note = Some("Session expired — sign in again".into());
+            }
+            Event::Note(note) => st.note = Some(note),
+            Event::SignedIn(token) => {
+                st.sign_in = None;
+                match token.and_then(|t| store::save_token(&t).map(|_| t).map_err(|e| format!("Failed to save token: {e}"))) {
+                    Ok(token) => {
+                        (st.note, st.token) = (None, Some(token));
+                        self.watch();
+                    }
+                    Err(e) => st.note = Some(e),
+                }
+            }
+            Event::Connection(id, true) => { st.connected.insert(id); }
+            Event::Connection(id, false) => { st.connected.remove(&id); }
+            Event::Approval(req) => self.pending.push_back(req),
+            Event::Cancel(req_id) => self.pending.retain(|r| r.req_id != req_id),
+            Event::Decision(Decision { req_id, decision }) => {
+                if let Some(i) = self.pending.iter().position(|r| r.req_id == req_id) {
+                    let req = self.pending.remove(i).unwrap();
+                    if decision == Choice::ApproveAndTrust && st.prefs.auto_approve_instances.insert(req.instance_id) { self.save_prefs(); }
+                    if decision != Choice::Deny { let _ = req.approve.send(()); }
+                }
+            }
+            Event::WindowClosed(by_user) => { self.window = None; if by_user { self.pending.pop_front(); } else { self.pending.clear(); } }
+        }
+    }
+
+    /// Show the oldest request, or close the window if there are none.
+    fn sync_window(&mut self) {
+        let Some(req) = self.pending.front() else { self.window = None; return; };
+        let instance_name = self.state.instances.iter().find(|i| i.id == req.instance_id)
+            .map_or_else(|| "an instance".into(), |i| if i.owned { i.name.clone() } else { format!("{} (shared)", i.name) });
+        let view = Pending { req_id: req.req_id.clone(), instance_name, script: req.script.clone(), queued: self.pending.len() };
+        if let Some(window) = &self.window {
+            window.send_if_modified(|shown| {
+                let changed = *shown != view;
+                *shown = view;
+                changed
+            });
+            return;
+        }
+        let (window, mut views) = watch::channel(view);
+        self.window = Some(window);
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let by_user = confirm_window(&mut views, &events).await.unwrap_or_else(|e| {
+                eprintln!("solvebridge: {e}; denying pending requests");
+                false
+            });
+            // An error here means that we closed it.
+            if views.has_changed().is_ok() { let _ = events.send(Event::WindowClosed(by_user)); }
         });
-        let mut st = self.state.lock().unwrap();
-        if st.signing_in { st.sign_in_task = Some(handle); } else { handle.abort(); }
-    }
-
-    fn sign_out(self: &Arc<Self>) {
-        let _ = store::delete_token();
-        {
-            let mut st = self.state.lock().unwrap();
-            st.token = None;
-            st.signing_in = false;
-            st.status_note = None;
-            st.instances.clear();
-            st.connected.clear();
-            if let Some(h) = st.sign_in_task.take() { h.abort(); }
-            if let Some(h) = st.watcher.take() { h.abort(); }
-            st.manager.disconnect_all();
-        }
-        self.purge_pending(None);
-        self.emit_menu();
-    }
-
-    fn toggle_enable(self: &Arc<Self>, inst_id: i64) {
-        let disabled = {
-            let mut st = self.state.lock().unwrap();
-            let Some(owned) = st.instances.iter().find(|i| i.id == inst_id).map(|i| i.owned) else { return; };
-            let now_enabled = st.prefs.toggle_enabled(inst_id, owned);
-            let _ = st.prefs.save();
-            self.sync_bridges(&mut st);
-            !now_enabled
-        };
-        if disabled { self.purge_pending(Some(inst_id)); }
-        self.emit_menu();
-    }
-
-    fn toggle_auto_approve(&self, inst_id: i64) {
-        {
-            let mut st = self.state.lock().unwrap();
-            let now_auto = if st.prefs.auto_approve_instances.remove(&inst_id) { false } else { st.prefs.auto_approve_instances.insert(inst_id); true };
-            let _ = st.prefs.save();
-            st.manager.set_auto_approve(inst_id, now_auto);
-        }
-        self.emit_menu();
-    }
-
-    fn handle_click(self: &Arc<Self>, id: &str) {
-        match MenuAction::parse(id) {
-            Some(MenuAction::SignIn) => self.sign_in(), Some(MenuAction::SignOut) => self.sign_out(),
-            Some(MenuAction::Refresh) => self.refresh_notify.notify_one(), Some(MenuAction::ToggleEnable(inst_id)) => self.toggle_enable(inst_id),
-            Some(MenuAction::ToggleAutoApprove(inst_id)) => self.toggle_auto_approve(inst_id), None => {}
-        }
-    }
-
-    fn shutdown(self: &Arc<Self>) {
-        {
-            let mut st = self.state.lock().unwrap();
-            if let Some(h) = st.sign_in_task.take() { h.abort(); }
-            if let Some(h) = st.watcher.take() { h.abort(); }
-            st.manager.disconnect_all();
-        }
-        self.purge_pending(None);
     }
 }
 
-fn push_pending_js(view: &PendingApprovalView) -> String {
-    let json = serde_json::to_string(view).unwrap_or_else(|_| "null".into()).replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
-    format!("window.setPending({json});\n")
-}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WindowEvent { Ready, Message { value: Decision } }
 
-async fn run_confirm_popup(
-    ctrl: Arc<AppController>, popup_id: u64, initial: PendingApprovalView, mut rx: mpsc::UnboundedReceiver<Option<PendingApprovalView>>) {
-    let clear_slot = |ctrl: &Arc<AppController>| {
-        let mut slot = ctrl.popup.lock().unwrap();
-        if slot.as_ref().is_some_and(|h| h.id == popup_id) { *slot = None; }
-    };
-    let html_path = store::config_dir().join("confirm.html");
-    if let Some(p) = html_path.parent() && let Err(e) = std::fs::create_dir_all(p) {
-        eprintln!("solvebridge: failed to create config dir: {e}");
-        clear_slot(&ctrl);
-        ctrl.purge_pending(None);
-        return;
-    }
-    if let Err(e) = std::fs::write(&html_path, CONFIRM_HTML) {
-        eprintln!("solvebridge: failed to write confirm.html: {e}");
-        clear_slot(&ctrl);
-        ctrl.purge_pending(None);
-        return;
-    }
-    let imp_bin = std::env::var("IMP_BIN").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Imp".into());
-    let mut child = match Command::new(&imp_bin).args(["--web", "Solvebridge — Approve Script"]).arg(&html_path)
-        .args(["--live", "--key", "--frame", "540x380"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("solvebridge: failed to launch {imp_bin} --web: {e}");
-                clear_slot(&ctrl);
-                ctrl.purge_pending(None);
-                return;
-            }
-        };
-    let mut stdin = child.stdin.take();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let (mut latest, mut ready, mut closing) = (initial, false, false);
-
-    loop {
+/// Show each of `views` in an Imp window until it closes or `views` ends. True if the user closed it.
+async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &UnboundedSender<Event>) -> Result<bool, String> {
+    let html = store::write_config("confirm.html", CONFIRM_HTML)?;
+    let imp = std::env::var("IMP_BIN").unwrap_or_else(|_| "Imp".into());
+    let mut child = Command::new(&imp).args(["--web", "Solvebridge — Approve Script"]).arg(&html).args(["--live", "--key", "--frame", "540x380"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("failed to launch {imp} --web: {e}"))?;
+    let (mut stdin, mut lines) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()).lines());
+    let mut ready = false;
+    let ended = loop {
         tokio::select! {
-            line = lines.next_line() => match line {
-                Ok(Some(text)) => {
-                    let Ok(ev) = serde_json::from_str::<ImpWebEvent>(&text) else { continue; };
-                    if ev.kind == "ready" {
-                        ready = true;
-                        if let Some(w) = stdin.as_mut() { let _ = w.write_all(push_pending_js(&latest).as_bytes()).await; let _ = w.flush().await; }
-                    } else if ev.kind == "message" && let Some(val) = ev.value && let Ok(dec) = serde_json::from_value::<PopupDecision>(val) {
-                        ctrl.resolve_approval(Some(&dec.req_id), dec.decision);
-                    }
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break false; };
+                match serde_json::from_str(&line) {
+                    Ok(WindowEvent::Ready) => ready = true,
+                    Ok(WindowEvent::Message { value }) => { let _ = events.send(Event::Decision(value)); continue; }
+                    Err(_) => continue,
                 }
-                _ => break
-            },
-            upd = rx.recv() => match upd {
-                Some(Some(view)) => {
-                    latest = view;
-                    if ready && let Some(w) = stdin.as_mut() { let _ = w.write_all(push_pending_js(&latest).as_bytes()).await; let _ = w.flush().await; }
-                }
-                Some(None) | None => { closing = true; drop(stdin.take()); break; }
             }
+            changed = views.changed() => if changed.is_err() { break true; }
         }
-    }
+        if ready {
+            let js = format!("window.setPending({});\n", json!(*views.borrow_and_update()));
+            let _ = stdin.write_all(js.as_bytes()).await;
+        }
+    };
     drop(stdin);
-    let status = child.wait().await.ok();
-    clear_slot(&ctrl);
-    if closing { return; }
-    if status.and_then(|s| s.code()) == Some(2) { ctrl.resolve_approval(None, ApprovalDecision::Deny); } else {
-        eprintln!("solvebridge: confirm popup exited unexpectedly ({status:?}); denying pending requests");
-        ctrl.purge_pending(None);
-    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if ended || status.code() == Some(2) { Ok(!ended) } else { Err(format!("approval window exited unexpectedly ({status})")) }
 }
+
+#[derive(Deserialize)]
+struct Click { click: String }
 
 pub async fn run() {
-    let (approval_tx, mut approval_rx) = mpsc::unbounded_channel();
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
-    let (feed_tx, mut feed_rx) = mpsc::unbounded_channel();
-    let (menu_tx, mut menu_rx) = mpsc::unbounded_channel();
-    let ctrl = Arc::new(AppController::new(approval_tx, status_tx, feed_tx, menu_tx));
-
-    let writer = tokio::spawn(async move {
-        let mut out = tokio::io::stdout();
-        while let Some(menu) = menu_rx.recv().await {
-            if let Ok(mut line) = serde_json::to_string(&menu) {
-                line.push('\n');
-                if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() { break; }
-            }
-        }
-    });
-
-    let c1 = ctrl.clone();
-    let h1 = tokio::spawn(async move { while let Some(ev) = feed_rx.recv().await { c1.handle_feed_event(ev); } });
-    let c2 = ctrl.clone();
-    let h2 = tokio::spawn(async move { while let Some((id, conn)) = status_rx.recv().await { c2.handle_conn_status(id, conn); } });
-    let c3 = ctrl.clone();
-    let h3 = tokio::spawn(async move { while let Some(ev) = approval_rx.recv().await { c3.handle_approval_event(ev); } });
-
-    ctrl.start_watcher();
-
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    #[cfg(unix)] let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-
+    let (events, mut received) = mpsc::unbounded_channel();
+    let mut app = App::new(events);
+    app.watch();
+    let (mut lines, mut out) = (BufReader::new(tokio::io::stdin()).lines(), tokio::io::stdout());
+    let mut shown = Value::Null;
     loop {
-        #[cfg(unix)] let term = async { if let Some(s) = sigterm.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } };
-        #[cfg(not(unix))] let term = std::future::pending::<()>();
-
+        app.sync_window();
+        let menu = app.state.menu();
+        if menu != shown {
+            if out.write_all(format!("{menu}\n").as_bytes()).await.is_err() || out.flush().await.is_err() { return; }
+            shown = menu;
+        }
         tokio::select! {
-            line = stdin_lines.next_line() => match line {
-                Ok(Some(text)) => {
-                    if let Ok(ev) = serde_json::from_str::<ClickEvent>(&text) { ctrl.handle_click(&ev.click); }
-                }
-                Ok(None) | Err(_) => break
+            Some(event) = received.recv() => app.handle(event),
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => if let Ok(Click { click }) = serde_json::from_str(&line) { app.click(&click); },
+                _ => return,
             },
-            _ = tokio::signal::ctrl_c() => break,
-            _ = term => break
         }
     }
-
-    ctrl.shutdown();
-    for h in [h1, h2, h3] {
-        h.abort();
-        let _ = h.await;
-    }
-    drop(ctrl);
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
 }

@@ -12,9 +12,6 @@ pub struct InstanceInfo { pub id: i64, pub name: String, pub running: bool, pub 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SnapshotPayload { pub instances: Vec<InstanceInfo> }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct GetAppResponse { pub url: String }
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HelloFrame { pub event: String, pub platform: String, pub app: String }
 

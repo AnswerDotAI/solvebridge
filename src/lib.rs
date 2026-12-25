@@ -247,10 +247,7 @@ impl App {
         self.window = Some(window);
         let events = self.events.clone();
         tokio::spawn(async move {
-            let by_user = confirm_window(&mut views, &events).await.unwrap_or_else(|e| {
-                eprintln!("solvebridge: {e}; denying pending requests");
-                false
-            });
+            let by_user = confirm_window(&mut views, &events).await.inspect_err(|e| eprintln!("solvebridge: {e}; denying pending requests")).is_ok();
             // An error here means that we closed it.
             if views.has_changed().is_ok() { let _ = events.send(Event::WindowClosed(by_user)); }
         });
@@ -261,12 +258,12 @@ impl App {
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum WindowEvent { Ready, Message { value: Decision } }
 
-/// Show each of `views` in an Imp window until it closes or `views` ends. True if the user closed it.
-async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &UnboundedSender<Event>) -> Result<bool, String> {
+/// Show each of `views` in an Imp window until it closes or `views` ends.
+async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &UnboundedSender<Event>) -> Result<(), String> {
     let html = store::write_config("confirm.html", CONFIRM_HTML)?;
     let imp = std::env::var("IMP_BIN").unwrap_or_else(|_| "Imp".into());
     let mut child = Command::new(&imp).args(["--web", "Solvebridge — Approve Script"]).arg(&html).args(["--live", "--key", "--frame", "540x380"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("failed to launch {imp} --web: {e}"))?;
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| format!("failed to launch {imp} --web: {e}"))?;
     let (mut stdin, mut lines) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()).lines());
     let mut ready = false;
     let ended = loop {
@@ -282,13 +279,13 @@ async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &Unbounded
             changed = views.changed() => if changed.is_err() { break true; }
         }
         if ready {
-            let js = format!("window.setPending({});\n", json!(*views.borrow_and_update()));
+            let js = format!("window.setPending({});\n", serde_json::to_string(&*views.borrow_and_update()).unwrap());
             let _ = stdin.write_all(js.as_bytes()).await;
         }
     };
     drop(stdin);
     let status = child.wait().await.map_err(|e| e.to_string())?;
-    if ended || status.code() == Some(2) { Ok(!ended) } else { Err(format!("approval window exited unexpectedly ({status})")) }
+    if ended || status.code() == Some(2) { Ok(()) } else { Err(format!("approval window exited unexpectedly ({status})")) }
 }
 
 #[derive(Deserialize)]

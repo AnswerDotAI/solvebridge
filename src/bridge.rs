@@ -29,12 +29,10 @@ impl Drop for Withdraw { fn drop(&mut self) { let _ = self.1.send(Event::Cancel(
 
 pub type RunnerFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ExecOutput, String>> + Send>> + Send + Sync>;
 
-pub fn default_runner() -> RunnerFn { Arc::new(|script: String| Box::pin(async move { run_osascript(&script).await })) }
-
 #[derive(Clone)]
 pub struct WsSessionConfig {
-    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_timeout: Duration, pub runner: RunnerFn,
-    pub events: mpsc::UnboundedSender<Event>
+    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_timeout: Duration,
+    pub runner: Option<RunnerFn>, pub events: mpsc::UnboundedSender<Event>
 }
 
 struct ConnectedGuard<'a>(&'a WsSessionConfig);
@@ -68,31 +66,37 @@ pub async fn run_ws_session(cfg: &WsSessionConfig) -> Result<(), String> {
 
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-    // Dropping the set stops the writer and any script still waiting.
+    let write = async move { while let Some(msg) = out_rx.recv().await { if sink.send(msg).await.is_err() { break; } } };
+    let mut writer = std::pin::pin!(write);
+    // Dropping the set stops any script still waiting.
     let mut handlers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-
-    handlers.spawn(async move { while let Some(msg) = out_rx.recv().await { if sink.send(msg).await.is_err() { break; } } });
 
     if let Ok(hello) = serde_json::to_string(&HelloFrame::current()) { let _ = out_tx.send(Message::Text(hello.into())); }
 
-    while let Some(Ok(frame)) = stream.next().await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = &mut writer => break,
+            next = stream.next() => match next { Some(Ok(frame)) => frame, _ => break },
+        };
         while handlers.try_join_next().is_some() {}
         match frame {
             Message::Text(text) => {
                 let Ok(msg) = serde_json::from_str::<IncomingFrame>(&text) else { continue; };
-                let (Some(id), Some(cmd)) = (msg.id, msg.cmd) else { continue; };
-                match cmd.as_str() {
+                let id = msg.id;
+                match msg.cmd.as_str() {
                     "ping" => send_reply(&out_tx, &ReplyFrame::Ping { id, ok: true, platform: PLATFORM.into() }),
                     "osascript" => {
-                        let (script, out_tx, cfg) = (msg.script.unwrap_or_default(), out_tx.clone(), cfg.clone());
+                        let (script, out_tx, cfg) = (msg.script, out_tx.clone(), cfg.clone());
                         handlers.spawn(async move {
-                            let reply = if approved(&cfg, &script).await { exec_reply(id, (cfg.runner)(script).await) }
-                            else { ReplyFrame::Error { id, error: "denied by user".into() } };
+                            let reply = if approved(&cfg, &script).await {
+                                exec_reply(id, match &cfg.runner { Some(f) => f(script).await, None => run_osascript(&script).await })
+                            } else { ReplyFrame::Error { id, error: "denied by user".into() } };
                             send_reply(&out_tx, &reply);
                         });
                     }
                     "sdef" => {
-                        let (app, out_tx) = (msg.app.unwrap_or_default(), out_tx.clone());
+                        let (app, out_tx) = (msg.app, out_tx.clone());
                         handlers.spawn(async move { send_reply(&out_tx, &exec_reply(id, run_sdef(&app).await)); });
                     }
                     other => send_reply(&out_tx, &ReplyFrame::Error { id, error: format!("unknown command `{other}`") }),
@@ -143,7 +147,7 @@ impl BridgeManager {
             if let Some(conn) = self.conns.get(&id) { conn.auto_approve.store(auto, Ordering::Relaxed); continue; }
             let auto_approve = Arc::new(AtomicBool::new(auto));
             let cfg = WsSessionConfig { ws_url: ws_url.clone(), cookie: token.into(), instance_id: id, auto_approve: auto_approve.clone(),
-                approval_timeout: APPROVAL_TIMEOUT, runner: default_runner(), events: self.events.clone() };
+                approval_timeout: APPROVAL_TIMEOUT, runner: None, events: self.events.clone() };
             let session = Task::spawn(async move { keep_open(|| run_ws_session(&cfg)).await });
             self.conns.insert(id, ManagedConn { ws_url, auto_approve, _session: session });
         }

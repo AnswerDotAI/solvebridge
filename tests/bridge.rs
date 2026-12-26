@@ -63,6 +63,7 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
         assert_eq!(hello.platform, PLATFORM);
         assert_eq!(hello.app, "solvebridge");
 
+        ws.send(Message::Text(r#"{"cmd":"ping"}"#.into())).await.unwrap();
         ws.send(Message::Text(r#"{"id":"p1","cmd":"ping"}"#.into())).await.unwrap();
         let pong: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(pong, ReplyFrame::Ping { id: "p1".into(), ok: true, platform: PLATFORM.into() });
@@ -94,7 +95,7 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     let client = tokio::spawn(async move {
         // The peer drops the socket without a close handshake.
         run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone,
-            approval_timeout: Duration::from_secs(5), runner, events: tx }).await.expect("a connection that opened is not a failure");
+            approval_timeout: Duration::from_secs(5), runner: Some(runner), events: tx }).await.expect("a connection that opened is not a failure");
     });
 
     assert!(matches!(next(&mut events).await, Event::Connection(7, true)));
@@ -134,7 +135,7 @@ async fn approval_timeout_emits_cancel_and_denies() {
 
     let client = tokio::spawn(async move {
         let _ = run_ws_session(&WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
-            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), runner, events: tx }).await;
+            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), runner: Some(runner), events: tx }).await;
     });
 
     assert!(matches!(next(&mut events).await, Event::Connection(1, true)));

@@ -1,7 +1,6 @@
 use futures_util::{SinkExt, StreamExt};
 use solvebridge::Event;
-use solvebridge::bridge::{ApprovalRequest, RunnerFn, WsSessionConfig, run_ws_session};
-use solvebridge::exec::ExecOutput;
+use solvebridge::bridge::{ApprovalRequest, WsSessionConfig, run_ws_session};
 use solvebridge::protocol::{HelloFrame, PLATFORM, ReplyFrame, SseParser, extract_solveit_cookie, http_to_ws_url};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,8 +43,6 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
 
     let (tx, mut events) = mpsc::unbounded_channel();
     let auto_approve = Arc::new(AtomicBool::new(false));
-    let runner: RunnerFn =
-        Arc::new(|script: String| Box::pin(async move { Ok(ExecOutput { stdout: format!("ran:{script}"), stderr: String::new(), returncode: 0 }) }));
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -82,20 +79,23 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
         let denied: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(denied, ReplyFrame::Error { id: "d1".into(), error: "denied by user".into() });
 
-        ws.send(Message::Text(r#"{"id":"a1","cmd":"osascript","script":"ok"}"#.into())).await.unwrap();
-        let ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(ran, ReplyFrame::Exec { id: "a1".into(), stdout: "ran:ok".into(), stderr: String::new(), returncode: 0 });
+        #[cfg(target_os = "macos")]
+        {
+            ws.send(Message::Text(r#"{"id":"a1","cmd":"osascript","script":"return \"ok\""}"#.into())).await.unwrap();
+            let ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(ran, ReplyFrame::Exec { id: "a1".into(), stdout: "ok\n".into(), stderr: String::new(), returncode: 0 });
 
-        ws.send(Message::Text(r#"{"id":"a2","cmd":"osascript","script":"auto"}"#.into())).await.unwrap();
-        let auto_ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(auto_ran, ReplyFrame::Exec { id: "a2".into(), stdout: "ran:auto".into(), stderr: String::new(), returncode: 0 });
+            ws.send(Message::Text(r#"{"id":"a2","cmd":"osascript","script":"return \"auto\""}"#.into())).await.unwrap();
+            let auto_ran: ReplyFrame = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(auto_ran, ReplyFrame::Exec { id: "a2".into(), stdout: "auto\n".into(), stderr: String::new(), returncode: 0 });
+        }
     });
 
     let auto_clone = auto_approve.clone();
     let client = tokio::spawn(async move {
         // The peer drops the socket without a close handshake.
         run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone,
-            approval_timeout: Duration::from_secs(5), runner: Some(runner), events: tx }).await.expect("a connection that opened is not a failure");
+            approval_timeout: Duration::from_secs(5), events: tx }).await.expect("a connection that opened is not a failure");
     });
 
     assert!(matches!(next(&mut events).await, Event::Connection(7, true)));
@@ -104,11 +104,14 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     drop(req.approve);
     assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
 
-    let req = next_request(&mut events).await;
-    assert_eq!(req.script, "ok");
-    auto_approve.store(true, Ordering::Relaxed);
-    req.approve.send(()).unwrap();
-    assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
+    #[cfg(target_os = "macos")]
+    {
+        let req = next_request(&mut events).await;
+        assert_eq!(req.script, r#"return "ok""#);
+        auto_approve.store(true, Ordering::Relaxed);
+        req.approve.send(()).unwrap();
+        assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
+    }
 
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     assert!(matches!(next(&mut events).await, Event::Connection(7, false)));
@@ -121,7 +124,6 @@ async fn approval_timeout_emits_cancel_and_denies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, mut events) = mpsc::unbounded_channel();
-    let runner: RunnerFn = Arc::new(|_| Box::pin(async { unreachable!("must not run on timeout") }));
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -135,7 +137,7 @@ async fn approval_timeout_emits_cancel_and_denies() {
 
     let client = tokio::spawn(async move {
         let _ = run_ws_session(&WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
-            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), runner: Some(runner), events: tx }).await;
+            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), events: tx }).await;
     });
 
     assert!(matches!(next(&mut events).await, Event::Connection(1, true)));

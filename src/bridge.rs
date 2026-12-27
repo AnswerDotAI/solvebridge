@@ -5,7 +5,6 @@ use crate::{Event, Task};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,12 +26,10 @@ struct Withdraw(String, mpsc::UnboundedSender<Event>);
 
 impl Drop for Withdraw { fn drop(&mut self) { let _ = self.1.send(Event::Cancel(std::mem::take(&mut self.0))); } }
 
-pub type RunnerFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ExecOutput, String>> + Send>> + Send + Sync>;
-
 #[derive(Clone)]
 pub struct WsSessionConfig {
     pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_timeout: Duration,
-    pub runner: Option<RunnerFn>, pub events: mpsc::UnboundedSender<Event>
+    pub events: mpsc::UnboundedSender<Event>
 }
 
 struct ConnectedGuard<'a>(&'a WsSessionConfig);
@@ -89,9 +86,8 @@ pub async fn run_ws_session(cfg: &WsSessionConfig) -> Result<(), String> {
                     "osascript" => {
                         let (script, out_tx, cfg) = (msg.script, out_tx.clone(), cfg.clone());
                         handlers.spawn(async move {
-                            let reply = if approved(&cfg, &script).await {
-                                exec_reply(id, match &cfg.runner { Some(f) => f(script).await, None => run_osascript(&script).await })
-                            } else { ReplyFrame::Error { id, error: "denied by user".into() } };
+                            let reply = if approved(&cfg, &script).await { exec_reply(id, run_osascript(&script).await) }
+                            else { ReplyFrame::Error { id, error: "denied by user".into() } };
                             send_reply(&out_tx, &reply);
                         });
                     }
@@ -102,7 +98,6 @@ pub async fn run_ws_session(cfg: &WsSessionConfig) -> Result<(), String> {
                     other => send_reply(&out_tx, &ReplyFrame::Error { id, error: format!("unknown command `{other}`") }),
                 }
             }
-            Message::Ping(payload) => { let _ = out_tx.send(Message::Pong(payload)); }
             Message::Close(_) => break,
             _ => {}
         }
@@ -147,7 +142,7 @@ impl BridgeManager {
             if let Some(conn) = self.conns.get(&id) { conn.auto_approve.store(auto, Ordering::Relaxed); continue; }
             let auto_approve = Arc::new(AtomicBool::new(auto));
             let cfg = WsSessionConfig { ws_url: ws_url.clone(), cookie: token.into(), instance_id: id, auto_approve: auto_approve.clone(),
-                approval_timeout: APPROVAL_TIMEOUT, runner: None, events: self.events.clone() };
+                approval_timeout: APPROVAL_TIMEOUT, events: self.events.clone() };
             let session = Task::spawn(async move { keep_open(|| run_ws_session(&cfg)).await });
             self.conns.insert(id, ManagedConn { ws_url, auto_approve, _session: session });
         }

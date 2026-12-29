@@ -3,7 +3,8 @@ use crate::protocol::{DEFAULT_CHAN, HelloFrame, IncomingFrame, InstanceInfo, PLA
 use crate::store::Prefs;
 use crate::{Event, Task};
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,17 +29,21 @@ impl Drop for Withdraw { fn drop(&mut self) { let _ = self.1.send(Event::Cancel(
 
 #[derive(Clone)]
 pub struct WsSessionConfig {
-    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub approval_timeout: Duration,
-    pub events: mpsc::UnboundedSender<Event>
+    pub ws_url: String, pub cookie: String, pub instance_id: i64, pub auto_approve: Arc<AtomicBool>, pub connected: Arc<AtomicBool>,
+    pub approval_timeout: Duration, pub events: mpsc::UnboundedSender<Event>
 }
 
 struct ConnectedGuard<'a>(&'a WsSessionConfig);
 
 impl<'a> ConnectedGuard<'a> {
-    fn new(cfg: &'a WsSessionConfig) -> Self { let _ = cfg.events.send(Event::Connection(cfg.instance_id, true)); Self(cfg) }
+    fn set(cfg: &WsSessionConfig, up: bool) {
+        cfg.connected.store(up, Ordering::Relaxed);
+        let _ = cfg.events.send(Event::Connection);
+    }
+    fn new(cfg: &'a WsSessionConfig) -> Self { Self::set(cfg, true); Self(cfg) }
 }
 
-impl Drop for ConnectedGuard<'_> { fn drop(&mut self) { let _ = self.0.events.send(Event::Connection(self.0.instance_id, false)); } }
+impl Drop for ConnectedGuard<'_> { fn drop(&mut self) { Self::set(self.0, false); } }
 
 /// Ask the user, unless this instance is trusted. No answer in time means no.
 async fn approved(cfg: &WsSessionConfig, script: &str) -> bool {
@@ -58,45 +63,38 @@ pub async fn run_ws_session(cfg: &WsSessionConfig) -> Result<(), String> {
         req.headers_mut().insert("Cookie", cookie_val);
     }
 
-    let (ws, _) = connect_async(req).await.map_err(|e| format!("websocket connect failed: {e}"))?;
+    let (mut ws, _) = connect_async(req).await.map_err(|e| format!("websocket connect failed: {e}"))?;
     let _connected = ConnectedGuard::new(cfg);
-
-    let (mut sink, mut stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-    let write = async move { while let Some(msg) = out_rx.recv().await { if sink.send(msg).await.is_err() { break; } } };
-    let mut writer = std::pin::pin!(write);
     // Dropping the set stops any script still waiting.
-    let mut handlers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-
-    if let Ok(hello) = serde_json::to_string(&HelloFrame::current()) { let _ = out_tx.send(Message::Text(hello.into())); }
+    let mut handlers = tokio::task::JoinSet::new();
+    if !send_json(&mut ws, &HelloFrame::current()).await { return Ok(()); }
 
     loop {
         let frame = tokio::select! {
-            biased;
-            _ = &mut writer => break,
-            next = stream.next() => match next { Some(Ok(frame)) => frame, _ => break },
+            Some(res) = handlers.join_next(), if !handlers.is_empty() => {
+                if let Ok(reply) = res && !send_json(&mut ws, &reply).await { break; }
+                continue;
+            }
+            next = ws.next() => match next { Some(Ok(frame)) => frame, _ => break },
         };
-        while handlers.try_join_next().is_some() {}
         match frame {
             Message::Text(text) => {
                 let Ok(msg) = serde_json::from_str::<IncomingFrame>(&text) else { continue; };
                 let id = msg.id;
-                match msg.cmd.as_str() {
-                    "ping" => send_reply(&out_tx, &ReplyFrame::Ping { id, ok: true, platform: PLATFORM.into() }),
+                let reply = match msg.cmd.as_str() {
+                    "ping" => ReplyFrame::Ping { id, ok: true, platform: PLATFORM.into() },
                     "osascript" => {
-                        let (script, out_tx, cfg) = (msg.script, out_tx.clone(), cfg.clone());
+                        let cfg = cfg.clone();
                         handlers.spawn(async move {
-                            let reply = if approved(&cfg, &script).await { exec_reply(id, run_osascript(&script).await) }
-                            else { ReplyFrame::Error { id, error: "denied by user".into() } };
-                            send_reply(&out_tx, &reply);
+                            if approved(&cfg, &msg.script).await { exec_reply(id, run_osascript(&msg.script).await) }
+                            else { ReplyFrame::Error { id, error: "denied by user".into() } }
                         });
+                        continue;
                     }
-                    "sdef" => {
-                        let (app, out_tx) = (msg.app, out_tx.clone());
-                        handlers.spawn(async move { send_reply(&out_tx, &exec_reply(id, run_sdef(&app).await)); });
-                    }
-                    other => send_reply(&out_tx, &ReplyFrame::Error { id, error: format!("unknown command `{other}`") }),
-                }
+                    "sdef" => { handlers.spawn(async move { exec_reply(id, run_sdef(&msg.app).await) }); continue; }
+                    other => ReplyFrame::Error { id, error: format!("unknown command `{other}`") },
+                };
+                if !send_json(&mut ws, &reply).await { break; }
             }
             Message::Close(_) => break,
             _ => {}
@@ -105,8 +103,8 @@ pub async fn run_ws_session(cfg: &WsSessionConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn send_reply(out_tx: &mpsc::UnboundedSender<Message>, reply: &ReplyFrame) {
-    if let Ok(raw) = serde_json::to_string(reply) { let _ = out_tx.send(Message::Text(raw.into())); }
+async fn send_json<S: SinkExt<Message> + Unpin>(ws: &mut S, frame: &impl Serialize) -> bool {
+    ws.send(Message::Text(serde_json::to_string(frame).unwrap().into())).await.is_ok()
 }
 
 fn exec_reply(id: String, res: Result<ExecOutput, String>) -> ReplyFrame {
@@ -125,14 +123,16 @@ pub(crate) async fn keep_open<F: Future<Output = Result<(), E>>, E>(session: imp
     }
 }
 
-struct ManagedConn { ws_url: String, auto_approve: Arc<AtomicBool>, _session: Task }
+struct ManagedConn { ws_url: String, auto_approve: Arc<AtomicBool>, connected: Arc<AtomicBool>, _session: Task }
 
 pub struct BridgeManager { conns: HashMap<i64, ManagedConn>, events: mpsc::UnboundedSender<Event> }
 
 impl BridgeManager {
     pub fn new(events: mpsc::UnboundedSender<Event>) -> Self { Self { conns: HashMap::new(), events } }
 
-    /// Connect to each enabled running instance and drop every other connection. A dropped session reports that it ended and withdraws its requests.
+    pub fn connected(&self) -> HashSet<i64> { self.conns.iter().filter(|(_, c)| c.connected.load(Ordering::Relaxed)).map(|(&id, _)| id).collect() }
+
+    /// Connect to each enabled running instance and drop every other connection. A dropped session withdraws its requests.
     pub fn sync(&mut self, instances: &[InstanceInfo], prefs: &Prefs, token: &str) {
         let wanted: HashMap<i64, String> = instances.iter().filter(|i| i.running && prefs.is_enabled(i.id, i.owned))
             .filter_map(|i| Some((i.id, http_to_ws_url(i.url.as_deref()?, DEFAULT_CHAN).ok()?))).collect();
@@ -140,11 +140,11 @@ impl BridgeManager {
         for (id, ws_url) in wanted {
             let auto = prefs.is_auto_approve(id);
             if let Some(conn) = self.conns.get(&id) { conn.auto_approve.store(auto, Ordering::Relaxed); continue; }
-            let auto_approve = Arc::new(AtomicBool::new(auto));
+            let (auto_approve, connected) = (Arc::new(AtomicBool::new(auto)), Arc::new(AtomicBool::new(false)));
             let cfg = WsSessionConfig { ws_url: ws_url.clone(), cookie: token.into(), instance_id: id, auto_approve: auto_approve.clone(),
-                approval_timeout: APPROVAL_TIMEOUT, events: self.events.clone() };
+                connected: connected.clone(), approval_timeout: APPROVAL_TIMEOUT, events: self.events.clone() };
             let session = Task::spawn(async move { keep_open(|| run_ws_session(&cfg)).await });
-            self.conns.insert(id, ManagedConn { ws_url, auto_approve, _session: session });
+            self.conns.insert(id, ManagedConn { ws_url, auto_approve, connected, _session: session });
         }
     }
 

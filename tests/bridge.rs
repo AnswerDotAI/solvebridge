@@ -42,7 +42,7 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     let ws_url = format!("ws://{addr}/rusty/api/wsx?chan=mac");
 
     let (tx, mut events) = mpsc::unbounded_channel();
-    let auto_approve = Arc::new(AtomicBool::new(false));
+    let (auto_approve, connected) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -91,14 +91,14 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
         }
     });
 
-    let auto_clone = auto_approve.clone();
+    let (auto_clone, connected_clone) = (auto_approve.clone(), connected.clone());
     let client = tokio::spawn(async move {
         // The peer drops the socket without a close handshake.
-        run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone,
+        run_ws_session(&WsSessionConfig { ws_url, cookie: "test-cookie".into(), instance_id: 7, auto_approve: auto_clone, connected: connected_clone,
             approval_timeout: Duration::from_secs(5), events: tx }).await.expect("a connection that opened is not a failure");
     });
 
-    assert!(matches!(next(&mut events).await, Event::Connection(7, true)));
+    assert!(matches!(next(&mut events).await, Event::Connection) && connected.load(Ordering::Relaxed));
     let req = next_request(&mut events).await;
     assert_eq!((req.instance_id, req.script.as_str()), (7, "bad"));
     drop(req.approve);
@@ -114,7 +114,7 @@ async fn ws_bridge_hello_ping_approval_and_auto_approve() {
     }
 
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
-    assert!(matches!(next(&mut events).await, Event::Connection(7, false)));
+    assert!(matches!(next(&mut events).await, Event::Connection) && !connected.load(Ordering::Relaxed));
     client.await.unwrap();
     assert!(events.recv().await.is_none());
 }
@@ -137,10 +137,11 @@ async fn approval_timeout_emits_cancel_and_denies() {
 
     let client = tokio::spawn(async move {
         let _ = run_ws_session(&WsSessionConfig { ws_url: format!("ws://{addr}/rusty/api/wsx?chan=mac"), cookie: "c".into(), instance_id: 1,
-            auto_approve: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), events: tx }).await;
+            auto_approve: Arc::new(AtomicBool::new(false)), connected: Arc::new(AtomicBool::new(false)), approval_timeout: Duration::from_millis(50), events: tx
+        }).await;
     });
 
-    assert!(matches!(next(&mut events).await, Event::Connection(1, true)));
+    assert!(matches!(next(&mut events).await, Event::Connection));
     let req = next_request(&mut events).await;
     assert!(matches!(next(&mut events).await, Event::Cancel(id) if id == req.req_id));
     assert!(req.approve.is_closed());

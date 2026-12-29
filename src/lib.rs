@@ -36,13 +36,13 @@ pub enum Event {
     AuthExpired,
     Note(String),
     SignedIn(Result<String, String>),
-    /// `(instance_id, connected)`, sent when a session opens and when it ends
-    Connection(i64, bool),
+    /// Sent when a session opens or ends so the menu refreshes
+    Connection,
     Approval(ApprovalRequest),
     Cancel(String),
     Decision(Decision),
-    /// The approval window has gone. True if the user closed it.
-    WindowClosed(bool),
+    /// The approval window has gone. `Some(req_id)` if the user closed it while showing that request, `None` if it failed.
+    WindowClosed(Option<String>),
 }
 
 /// A background task that stops when dropped
@@ -143,6 +143,9 @@ impl App {
     fn save_prefs(&mut self) {
         if let Err(e) = self.state.prefs.save() { eprintln!("solvebridge: failed to save preferences: {e}"); }
         self.sync_bridges();
+        for req in std::mem::take(&mut self.pending) {
+            if self.state.prefs.is_auto_approve(req.instance_id) { let _ = req.approve.send(()); } else { self.pending.push_back(req); }
+        }
     }
 
     fn sign_in(&mut self) {
@@ -214,18 +217,18 @@ impl App {
                     Err(e) => st.note = Some(e),
                 }
             }
-            Event::Connection(id, true) => { st.connected.insert(id); }
-            Event::Connection(id, false) => { st.connected.remove(&id); }
-            Event::Approval(req) => self.pending.push_back(req),
+            Event::Connection => {}
+            Event::Approval(req) => { if st.prefs.is_auto_approve(req.instance_id) { let _ = req.approve.send(()); } else { self.pending.push_back(req); } }
             Event::Cancel(req_id) => self.pending.retain(|r| r.req_id != req_id),
             Event::Decision(Decision { req_id, decision }) => {
                 if let Some(i) = self.pending.iter().position(|r| r.req_id == req_id) {
                     let req = self.pending.remove(i).unwrap();
-                    if decision == Choice::ApproveAndTrust && st.prefs.auto_approve_instances.insert(req.instance_id) { self.save_prefs(); }
                     if decision != Choice::Deny { let _ = req.approve.send(()); }
+                    if decision == Choice::ApproveAndTrust && st.prefs.auto_approve_instances.insert(req.instance_id) { self.save_prefs(); }
                 }
             }
-            Event::WindowClosed(by_user) => { self.window = None; if by_user { self.pending.pop_front(); } else { self.pending.clear(); } }
+            Event::WindowClosed(_) if self.window.as_ref().is_none_or(|w| !w.is_closed()) => {}
+            Event::WindowClosed(id) => { self.window = None; match id { Some(id) => self.pending.retain(|r| r.req_id != id), None => self.pending.clear() } }
         }
     }
 
@@ -247,9 +250,12 @@ impl App {
         self.window = Some(window);
         let events = self.events.clone();
         tokio::spawn(async move {
-            let by_user = confirm_window(&mut views, &events).await.inspect_err(|e| eprintln!("solvebridge: {e}; denying pending requests")).is_ok();
+            let closed = confirm_window(&mut views, &events).await.inspect_err(|e| eprintln!("solvebridge: {e}; denying pending requests")).ok();
             // An error here means that we closed it.
-            if views.has_changed().is_ok() { let _ = events.send(Event::WindowClosed(by_user)); }
+            if views.has_changed().is_ok() {
+                drop(views);
+                let _ = events.send(Event::WindowClosed(closed));
+            }
         });
     }
 }
@@ -259,13 +265,13 @@ impl App {
 enum WindowEvent { Ready, Message { value: Decision } }
 
 /// Show each of `views` in an Imp window until it closes or `views` ends.
-async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &UnboundedSender<Event>) -> Result<(), String> {
+async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &UnboundedSender<Event>) -> Result<String, String> {
     let html = store::write_config("confirm.html", CONFIRM_HTML)?;
     let imp = std::env::var("IMP_BIN").unwrap_or_else(|_| "Imp".into());
     let mut child = Command::new(&imp).args(["--web", "Solvebridge — Approve Script"]).arg(&html).args(["--live", "--key", "--frame", "540x380"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| format!("failed to launch {imp} --web: {e}"))?;
     let (mut stdin, mut lines) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()).lines());
-    let mut ready = false;
+    let (mut ready, mut shown) = (false, views.borrow().req_id.clone());
     let ended = loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -279,13 +285,14 @@ async fn confirm_window(views: &mut watch::Receiver<Pending>, events: &Unbounded
             changed = views.changed() => if changed.is_err() { break true; }
         }
         if ready {
-            let js = format!("window.setPending({});\n", serde_json::to_string(&*views.borrow_and_update()).unwrap());
-            let _ = stdin.write_all(js.as_bytes()).await;
+            let (id, raw) = { let p = views.borrow_and_update(); (p.req_id.clone(), serde_json::to_string(&*p).unwrap()) };
+            if stdin.write_all(format!("window.setPending({raw});\n").as_bytes()).await.is_err() { break false; }
+            shown = id;
         }
     };
     drop(stdin);
     let status = child.wait().await.map_err(|e| e.to_string())?;
-    if ended || status.code() == Some(2) { Ok(()) } else { Err(format!("approval window exited unexpectedly ({status})")) }
+    if ended || status.code() == Some(2) { Ok(shown) } else { Err(format!("approval window exited unexpectedly ({status})")) }
 }
 
 #[derive(Deserialize)]
@@ -299,6 +306,7 @@ pub async fn run() {
     let mut shown = Value::Null;
     loop {
         app.sync_window();
+        app.state.connected = app.bridges.connected();
         let menu = app.state.menu();
         if menu != shown {
             if out.write_all(format!("{menu}\n").as_bytes()).await.is_err() || out.flush().await.is_err() { return; }

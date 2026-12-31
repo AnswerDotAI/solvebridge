@@ -1,5 +1,6 @@
 use futures_util::{SinkExt, StreamExt};
 use solvebridge::Event;
+use solvebridge::auth::validate_login_url;
 use solvebridge::bridge::{ApprovalRequest, WsSessionConfig, run_ws_session};
 use solvebridge::protocol::{HelloFrame, PLATFORM, ReplyFrame, SseParser, extract_solveit_cookie, http_to_ws_url};
 use std::sync::Arc;
@@ -33,6 +34,11 @@ fn sse_and_url_parsing() {
     assert_eq!(http_to_ws_url("https://abc.solve.it.com/", "mac").unwrap(), "wss://abc.solve.it.com/rusty/api/wsx?chan=mac");
     assert_eq!(http_to_ws_url("http://localhost:5001", "mac").unwrap(), "ws://localhost:5001/rusty/api/wsx?chan=mac");
     assert_eq!(extract_solveit_cookie(["other=1; Path=/", "_solveit=signed.tok; HttpOnly; Path=/"]).as_deref(), Some("signed.tok"));
+    assert_eq!(validate_login_url(" https://accounts.google.com/o/oauth2/auth \n").unwrap(), "https://accounts.google.com/o/oauth2/auth");
+    assert_eq!(validate_login_url("http://127.0.0.1:5001/login").unwrap(), "http://127.0.0.1:5001/login");
+    for bad in ["", "   ", "/Applications/Calculator.app", "file:///etc/passwd", "javascript:alert(1)", "https://"] {
+        assert!(validate_login_url(bad).is_err(), "expected error for {bad:?}");
+    }
 }
 
 #[tokio::test]
@@ -187,21 +193,21 @@ async fn macos_sdef_runs_and_expands_xinclude() {
 
 #[test]
 fn menu() {
-    use solvebridge::State;
+    use solvebridge::Session;
     use solvebridge::protocol::InstanceInfo;
+    use solvebridge::store::Prefs;
+    use std::collections::HashSet;
 
-    let menu = State::default().menu();
-    assert_eq!(
-        (&menu["title"], menu["items"].as_array().unwrap().len(), &menu["items"][0]["id"]), (&"Solvebridge (not signed in)".into(), 1, &"sign_in".into())
-    );
+    let mut prefs = Prefs::default();
+    let m = Session::<()>::SignedOut.menu(&prefs, None, &HashSet::new());
+    assert_eq!((&m["title"], m["items"].as_array().unwrap().len(), &m["items"][0]["id"]), (&"Solvebridge (not signed in)".into(), 1, &"sign_in".into()));
 
     let inst = |id, name: &str, owned| InstanceInfo { id, name: name.into(), running: true, owned, url: None };
-    let mut state =
-        State { token: Some("tok".into()), instances: vec![inst(2, "team", false), inst(1, "alpha", true)], connected: [1].into(), ..Default::default() };
-    state.prefs.auto_approve_instances.insert(1);
-    let menu = state.menu();
-    let items = &menu["items"];
-    assert_eq!(menu["title"], "Solvebridge (1 connected)");
+    prefs.auto_approve_instances.insert(1);
+    let m =
+        Session::SignedIn { token: "tok".into(), watcher: (), instances: vec![inst(2, "team", false), inst(1, "alpha", true)] }.menu(&prefs, None, &[1].into());
+    let items = &m["items"];
+    assert_eq!(m["title"], "Solvebridge (1 connected)");
     assert_eq!(items[0]["title"], "● alpha (connected)");
     assert_eq!((&items[0]["items"][0]["id"], &items[0]["items"][0]["checked"]), (&"enable:1".into(), &true.into()));
     assert_eq!((&items[0]["items"][1]["id"], &items[0]["items"][1]["checked"]), (&"auto:1".into(), &true.into()));

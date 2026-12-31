@@ -5,7 +5,7 @@ Headless Rust plugin for `Imp` that connects remote `solve.it.com` kernels to lo
 ## How it works
 
 1. Install Solvebridge through `Imp`'s menu bar (`Manage Plugins...`) from a catalog containing `AnswerDotAI/solvebridge`. `Imp` launches the `solvebridge` binary as a child process so it inherits `Imp`'s `automation:com.apple.systemevents` permission and renders its submenu in `Imp`'s menu bar over JSON lines on stdio.
-2. Click `Sign in with Solveit...` in the Solvebridge submenu. Solvebridge starts `solve-lp`'s `/cli_login` pairing flow, opens Google sign-in in your browser, polls `/cli_token`, and stores the returned signed `_solveit` session cookie in `~/.config/solvebridge/session` with mode `0600`.
+2. Click `Sign in with Solveit...` in the Solvebridge submenu. Solvebridge starts `solve-lp`'s `/cli_login` pairing flow, opens Google sign-in in your browser, polls `/cli_token`, and stores the returned signed `_solveit` session cookie in `~/.config/solveit/session` with mode `0600`.
 3. Solvebridge subscribes to `GET /instance_events` (Server-Sent Events) on `solve-lp` to track your owned and shared running instances.
 4. For each enabled running instance (owned instances start enabled; shared instances stay paused until enabled), Solvebridge connects to `/rusty/api/wsx?chan=mac`, announces `{"event": "hello"}`, answers `ping` probes and read-only `sdef` dictionary lookups without prompting, and handles `osascript` requests. Unless `Auto-approve osascript` is checked for that instance, Solvebridge opens a confirmation panel through `$IMP_BIN --web ... --live --key --frame 540x380` using the embedded `ui/index.html`.
 

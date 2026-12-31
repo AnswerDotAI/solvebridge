@@ -7,19 +7,24 @@ use std::{fs, io};
 
 pub const DEFAULT_LP_URL: &str = "https://solve.it.com";
 
-pub fn config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") && !xdg.is_empty() { return PathBuf::from(xdg).join("solvebridge"); }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join("solvebridge")
+fn app_dir(app: &str) -> Result<PathBuf, String> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) { return Ok(xdg.join(app)); }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".config").join(app))
 }
 
-/// Write a file that only this user can read in the config directory.
-pub fn write_config(name: &str, text: &str) -> Result<PathBuf, String> {
-    let path = config_dir().join(name);
-    fs::create_dir_all(config_dir()).and_then(|()| fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path))
+pub fn config_dir() -> Result<PathBuf, String> { app_dir("solvebridge") }
+
+pub fn session_path() -> Result<PathBuf, String> { Ok(app_dir("solveit")?.join("session")) }
+
+fn write_private(path: PathBuf, text: &str) -> Result<PathBuf, String> {
+    path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path))
         .and_then(|mut file: fs::File| -> io::Result<()> { file.write_all(text.as_bytes()) }).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(path)
 }
+
+/// Write a file that only this user can read in the config directory.
+pub fn write_config(name: &str, text: &str) -> Result<PathBuf, String> { write_private(config_dir()?.join(name), text) }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Prefs {
@@ -31,7 +36,7 @@ pub fn toggle(ids: &mut HashSet<i64>, id: i64) { if !ids.remove(&id) { ids.inser
 
 impl Prefs {
     pub fn load() -> Self {
-        let Ok(raw) = fs::read_to_string(config_dir().join("prefs.json")) else { return Self::default(); };
+        let Some(raw) = config_dir().ok().and_then(|d| fs::read_to_string(d.join("prefs.json")).ok()) else { return Self::default(); };
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
@@ -52,8 +57,8 @@ impl Prefs {
     pub fn is_auto_approve(&self, id: i64) -> bool { self.auto_approve_instances.contains(&id) }
 }
 
-pub fn load_token() -> Option<String> { fs::read_to_string(config_dir().join("session")).ok().map(|raw| raw.trim().to_string()).filter(|t| !t.is_empty()) }
+pub fn load_token() -> Option<String> { fs::read_to_string(session_path().ok()?).ok().map(|raw| raw.trim().to_string()).filter(|t| !t.is_empty()) }
 
-pub fn save_token(token: &str) -> Result<PathBuf, String> { write_config("session", token) }
+pub fn save_token(token: &str) -> Result<PathBuf, String> { write_private(session_path()?, token) }
 
-pub fn delete_token() { let _ = fs::remove_file(config_dir().join("session")); }
+pub fn delete_token() { if let Ok(path) = session_path() { let _ = fs::remove_file(path); } }

@@ -1,7 +1,14 @@
 use crate::protocol::extract_solveit_cookie;
 use reqwest::header::SET_COOKIE;
 use std::time::{Duration, Instant};
+use url::Url;
 use uuid::Uuid;
+
+pub fn validate_login_url(raw: &str) -> Result<String, String> {
+    let url = Url::parse(raw.trim()).map_err(|e| format!("cli_login returned an invalid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err(format!("cli_login returned unsupported URL scheme `{}`", url.scheme())); }
+    Ok(url.into())
+}
 
 pub async fn start_cli_login(client: &reqwest::Client, lp_url: &str) -> Result<(String, String), String> {
     let paircode = Uuid::new_v4().to_string();
@@ -10,9 +17,7 @@ pub async fn start_cli_login(client: &reqwest::Client, lp_url: &str) -> Result<(
     let status = resp.status();
     let body = resp.text().await.map_err(|e| format!("cli_login body read failed: {e}"))?;
     if !status.is_success() { return Err(format!("cli_login returned HTTP {status}: {body}")); }
-    let login_url = body.trim().to_string();
-    if login_url.is_empty() { return Err("cli_login returned an empty URL".into()); }
-    Ok((paircode, login_url))
+    Ok((paircode, validate_login_url(&body)?))
 }
 
 pub async fn poll_cli_token(client: &reqwest::Client, lp_url: &str, paircode: &str, poll_interval: Duration, max_wait: Duration) -> Result<String, String> {
